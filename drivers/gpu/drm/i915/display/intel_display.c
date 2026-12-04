@@ -98,6 +98,7 @@
 #include "intel_hdmi.h"
 #include "intel_hotplug.h"
 #include "intel_initial_plane.h"
+#include "intel_joiner.h"
 #include "intel_link_bw.h"
 #include "intel_lt_phy.h"
 #include "intel_lvds.h"
@@ -190,53 +191,6 @@ is_trans_port_sync_mode(const struct intel_crtc_state *crtc_state)
 {
 	return is_trans_port_sync_master(crtc_state) ||
 		is_trans_port_sync_slave(crtc_state);
-}
-
-/*
- * Return a bitmask of all the start indices of consecutive bitfields of size
- * width in mask.
- */
-static unsigned long find_consecutive_bits(unsigned long mask, int width)
-{
-	unsigned long bit, out_mask = 0;
-
-	if (!width)
-		return 0;
-
-	for_each_set_bit(bit, &mask, BITS_PER_TYPE(mask)) {
-		/* For each set bit, see if the following bits are set also */
-		unsigned long bitfield = GENMASK(bit + width - 1, bit);
-
-		if ((mask & bitfield) == bitfield)
-			out_mask |= BIT(bit);
-	}
-
-	return out_mask;
-}
-
-/*
- * Return a bitmask of all valid joiner primary pipes for joining
- * num_joined_pipes pipes. For completeness, return all valid pipes for
- * num_joined_pipes == 1.
- *
- * Return 0 if the platform doesn't support joining for the requested number of
- * pipes, or there are not enough consecutive pipes available.
- */
-u8 intel_joiner_valid_primary_pipe_mask(struct intel_display *display, int num_joined_pipes)
-{
-	if (num_joined_pipes == 1) {
-		return DISPLAY_RUNTIME_INFO(display)->pipe_mask;
-	} else if (num_joined_pipes == 2) {
-		if (!HAS_UNCOMPRESSED_JOINER(display) && !HAS_BIGJOINER(display))
-			return 0;
-	} else if (num_joined_pipes == 4) {
-		if (!HAS_ULTRAJOINER(display))
-			return 0;
-	} else {
-		return 0;
-	}
-
-	return find_consecutive_bits(DISPLAY_RUNTIME_INFO(display)->pipe_mask, num_joined_pipes);
 }
 
 static enum pipe joiner_primary_pipe(const struct intel_crtc_state *crtc_state)
@@ -5608,6 +5562,11 @@ intel_pipe_config_compare(const struct intel_crtc_state *current_config,
 	PIPE_CONF_CHECK_I(dsc.slice_config.streams_per_pipe);
 	PIPE_CONF_CHECK_I(dsc.compressed_bpp_x16);
 
+	PIPE_CONF_CHECK_I(cvt_emp.type);
+	PIPE_CONF_CHECK_I(cvt_emp.header.hb0);
+	PIPE_CONF_CHECK_I(cvt_emp.first_data_set.data_set_length);
+	PIPE_CONF_CHECK_I(cvt_emp.first_data_set.pb0);
+
 	PIPE_CONF_CHECK_BOOL(splitter.enable);
 	PIPE_CONF_CHECK_I(splitter.link_count);
 	PIPE_CONF_CHECK_I(splitter.pixel_overlap);
@@ -5643,6 +5602,16 @@ intel_pipe_config_compare(const struct intel_crtc_state *current_config,
 	}
 
 	PIPE_CONF_CHECK_I(set_context_latency);
+
+	PIPE_CONF_CHECK_BOOL(frl.enable);
+	PIPE_CONF_CHECK_BOOL(frl.rsrc_sched_en);
+	PIPE_CONF_CHECK_I(frl.required_lanes);
+	PIPE_CONF_CHECK_I(frl.tb_actual);
+	PIPE_CONF_CHECK_I(frl.active_char_buf_threshold);
+	PIPE_CONF_CHECK_I(frl.link_m);
+	PIPE_CONF_CHECK_I(frl.link_n);
+	PIPE_CONF_CHECK_I(frl.hcactive_tb);
+	PIPE_CONF_CHECK_I(frl.hctotal_tb);
 
 #undef PIPE_CONF_CHECK_X
 #undef PIPE_CONF_CHECK_I
