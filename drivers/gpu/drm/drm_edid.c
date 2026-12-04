@@ -4215,6 +4215,8 @@ static int add_detailed_modes(struct drm_connector *connector,
 #define CTA_EXT_DB_HDR_STATIC_METADATA	6
 #define CTA_EXT_DB_420_VIDEO_DATA	14
 #define CTA_EXT_DB_420_VIDEO_CAP_MAP	15
+#define CTA_EXT_DB_T7VTDB		0x22
+#define CTA_EXT_DB_T10VTDB		0x2a
 #define CTA_EXT_DB_HF_EEODB		0x78
 #define CTA_EXT_DB_HF_SCDB		0x79
 
@@ -5292,6 +5294,18 @@ static bool cea_db_is_hdmi_hdr_metadata_block(const struct cea_db *db)
 		cea_db_payload_len(db) >= 3;
 }
 
+static bool cea_db_is_t7vtdb(const struct cea_db *db)
+{
+	return cea_db_is_extended_tag(db, CTA_EXT_DB_T7VTDB) &&
+		cea_db_payload_len(db) >= 2 + sizeof(struct displayid_detailed_timings_1);
+}
+
+static bool cea_db_is_t10vtdb(const struct cea_db *db)
+{
+	return cea_db_is_extended_tag(db, CTA_EXT_DB_T10VTDB) &&
+		cea_db_payload_len(db) >= 2 + sizeof(struct displayid_formula_timings_9);
+}
+
 /*
  * Get the HF-EEODB override extension block count from EDID.
  *
@@ -5380,6 +5394,68 @@ out:
 	*y420cmdb_map = map;
 }
 
+static struct drm_display_mode *
+drm_mode_displayid_detailed(struct drm_device *dev,
+			    const struct displayid_detailed_timings_1 *timings,
+			    bool type_7);
+static struct drm_display_mode *
+drm_mode_displayid_formula_timing(struct drm_device *dev, const u8 *desc,
+				  int timing_size, bool type_10);
+
+static int add_cta_t7vtdb_modes(struct drm_connector *connector,
+				const struct cea_db *db)
+{
+	const u8 *data = cea_db_data(db);
+	int len = cea_db_payload_len(db);
+	const struct displayid_detailed_timings_1 *timings;
+	struct drm_display_mode *newmode;
+
+	/* data[0] = extended tag (0x22), data[1] = revision/flags, data[2..] = 20B timing */
+	if (len < 2 + sizeof(*timings))
+		return 0;
+
+	timings = (const struct displayid_detailed_timings_1 *)(data + 2);
+	newmode = drm_mode_displayid_detailed(connector->dev, timings, true);
+	if (!newmode)
+		return 0;
+
+	drm_mode_probed_add(connector, newmode);
+	return 1;
+}
+
+static int add_cta_t10vtdb_modes(struct drm_connector *connector,
+				 const struct cea_db *db)
+{
+	const u8 *data = cea_db_data(db);
+	int len = cea_db_payload_len(db);
+	int timing_size, num_timings, i;
+	int num_modes = 0;
+
+	/* data[0] = extended tag (0x2a), data[1] = revision/size, data[2..] = timings */
+	if (len < 2)
+		return 0;
+
+	timing_size = 6 + ((data[1] & 0x70) >> 4);
+	if (timing_size < 6 || timing_size > 8)
+		return 0;
+
+	num_timings = (len - 2) / timing_size;
+	for (i = 0; i < num_timings; i++) {
+		struct drm_display_mode *newmode;
+
+		newmode = drm_mode_displayid_formula_timing(connector->dev,
+							    data + 2 + i * timing_size,
+							    timing_size, true);
+		if (!newmode)
+			continue;
+
+		drm_mode_probed_add(connector, newmode);
+		num_modes++;
+	}
+
+	return num_modes;
+}
+
 static int add_cea_modes(struct drm_connector *connector,
 			 const struct drm_edid *drm_edid)
 {
@@ -5401,6 +5477,10 @@ static int add_cea_modes(struct drm_connector *connector,
 			/* Add 4:2:0(only) modes present in EDID */
 			modes += do_y420vdb_modes(connector, vdb420,
 						  cea_db_payload_len(db) - 1);
+		} else if (cea_db_is_t7vtdb(db)) {
+			modes += add_cta_t7vtdb_modes(connector, db);
+		} else if (cea_db_is_t10vtdb(db)) {
+			modes += add_cta_t10vtdb_modes(connector, db);
 		}
 	}
 	cea_db_iter_end(&iter);
@@ -7125,24 +7205,94 @@ static int add_displayid_detailed_1_modes(struct drm_connector *connector,
 	return num_modes;
 }
 
-static struct drm_display_mode *drm_mode_displayid_formula(struct drm_device *dev,
-							   const struct displayid_formula_timings_9 *timings,
-							   bool type_10)
+static struct drm_display_mode *drm_cvt_rb2_mode(struct drm_device *dev,
+						 int hdisplay, int vdisplay,
+						 int vrefresh)
 {
+	/* VESA CVT 1.2 / 2.0 Reduced Blanking v2 */
+	const int hblank = 80;
+	const int hsync = 32;
+	const int hfporch = 8;
+	const int vsync = 8;
+	const int min_vbporch = 6;
+	const int min_vfporch = 1;
+	const u64 min_vblank_us = 460;
+	struct drm_display_mode *mode;
+	u64 hperiod_est_ns;
+	int vbilines, vfporch, htotal, vtotal;
+
+	if (!hdisplay || !vdisplay || !vrefresh)
+		return NULL;
+
+	mode = drm_mode_create(dev);
+	if (!mode)
+		return NULL;
+
+	/* Estimated horizontal period in nanoseconds */
+	hperiod_est_ns = div64_u64((1000000ULL - min_vblank_us * vrefresh) * 1000ULL,
+				   (u64)vdisplay * vrefresh);
+	if (!hperiod_est_ns) {
+		drm_mode_destroy(dev, mode);
+		return NULL;
+	}
+
+	vbilines = div64_u64(min_vblank_us * 1000ULL, hperiod_est_ns) + 1;
+	if (vbilines < min_vfporch + vsync + min_vbporch)
+		vbilines = min_vfporch + vsync + min_vbporch;
+
+	vfporch = vbilines - vsync - min_vbporch;
+	htotal = hdisplay + hblank;
+	vtotal = vdisplay + vbilines;
+
+	mode->hdisplay = hdisplay;
+	mode->hsync_start = hdisplay + hfporch;
+	mode->hsync_end = mode->hsync_start + hsync;
+	mode->htotal = htotal;
+
+	mode->vdisplay = vdisplay;
+	mode->vsync_start = vdisplay + vfporch;
+	mode->vsync_end = mode->vsync_start + vsync;
+	mode->vtotal = vtotal;
+
+	/* CVT-RBv2 pixel clock granularity is 1 kHz */
+	mode->clock = div64_u64((u64)htotal * vtotal * vrefresh, 1000);
+	mode->flags = DRM_MODE_FLAG_PHSYNC | DRM_MODE_FLAG_NVSYNC;
+	mode->type = DRM_MODE_TYPE_DRIVER;
+	drm_mode_set_name(mode);
+
+	return mode;
+}
+
+static struct drm_display_mode *
+drm_mode_displayid_formula_timing(struct drm_device *dev, const u8 *desc,
+				  int timing_size, bool type_10)
+{
+	const struct displayid_formula_timings_9 *timings =
+		(const struct displayid_formula_timings_9 *)desc;
 	struct drm_display_mode *mode;
 	u16 hactive = le16_to_cpu(timings->hactive) + 1;
 	u16 vactive = le16_to_cpu(timings->vactive) + 1;
 	u8 timing_formula = timings->flags & 0x7;
+	int vrefresh;
 
-	/* TODO: support RB-v2 & RB-v3 */
-	if (timing_formula > 1)
+	if (type_10 && timing_size >= 7)
+		vrefresh = (desc[5] | ((desc[6] & 0x03) << 8)) + 1;
+	else
+		vrefresh = timings->vrefresh + 1;
+
+	/* TODO: support RB-v3 */
+	if (timing_formula > 2)
 		return NULL;
 
 	/* TODO: support video-optimized refresh rate */
 	if (timings->flags & (1 << 4))
 		drm_dbg_kms(dev, "Fractional vrefresh is not implemented, proceeding with non-video-optimized refresh rate");
 
-	mode = drm_cvt_mode(dev, hactive, vactive, timings->vrefresh + 1, timing_formula == 1, false, false);
+	if (timing_formula == 2)
+		mode = drm_cvt_rb2_mode(dev, hactive, vactive, vrefresh);
+	else
+		mode = drm_cvt_mode(dev, hactive, vactive, vrefresh,
+				    timing_formula == 1, false, false);
 	if (!mode)
 		return NULL;
 
@@ -7158,14 +7308,14 @@ static int add_displayid_formula_modes(struct drm_connector *connector,
 				       const struct displayid_block *block)
 {
 	const struct displayid_formula_timing_block *formula_block = (struct displayid_formula_timing_block *)block;
+	const u8 *timings_data = (const u8 *)formula_block->timings;
 	int num_timings;
 	struct drm_display_mode *newmode;
 	int num_modes = 0;
 	bool type_10 = block->tag == DATA_BLOCK_2_TYPE_10_FORMULA_TIMING;
 	int timing_size = 6 + ((formula_block->base.rev & 0x70) >> 4);
 
-	/* extended blocks are not supported yet */
-	if (timing_size != 6)
+	if (timing_size < 6 || timing_size > (type_10 ? 8 : 6))
 		return 0;
 
 	if (block->num_bytes % timing_size)
@@ -7173,9 +7323,9 @@ static int add_displayid_formula_modes(struct drm_connector *connector,
 
 	num_timings = block->num_bytes / timing_size;
 	for (int i = 0; i < num_timings; i++) {
-		const struct displayid_formula_timings_9 *timings = &formula_block->timings[i];
-
-		newmode = drm_mode_displayid_formula(connector->dev, timings, type_10);
+		newmode = drm_mode_displayid_formula_timing(connector->dev,
+							    timings_data + i * timing_size,
+							    timing_size, type_10);
 		if (!newmode)
 			continue;
 

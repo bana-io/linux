@@ -2795,23 +2795,28 @@ static bool is_port_valid(struct intel_display *display, enum port port)
 
 int intel_bios_hdmi_max_frl_rate(const struct intel_bios_encoder_data *devdata)
 {
-	struct intel_display *display = devdata->display;
+	struct intel_display *display;
 
-	if (display->vbt.version < 237)
+	if (!devdata)
+		return 0;
+
+	display = devdata->display;
+
+	if (DISPLAY_VER(display) < 14)
 		return 0;
 
 	/*
-	 * When hdmi_max_frl_rate_valid is 0 the VBT does not specify a maximum
-	 * FRL rate, so don't use it to limit the FRL rate on FRL-capable
-	 * platforms.
+	 * When the VBT is older than 237, hdmi_max_frl_rate_valid is 0, or
+	 * HDMI_MAX_FRL_RATE_PLATFORM is selected, the VBT does not cap the
+	 * FRL rate, so fall back to the platform default max (12 Gbps/lane).
 	 */
-	if (!devdata->child.hdmi_max_frl_rate_valid)
-		return display->platform.meteorlake ? 12000000 : 0;
+	if (display->vbt.version < 237 || !devdata->child.hdmi_max_frl_rate_valid)
+		return 12000000;
 
 	switch (devdata->child.hdmi_max_frl_rate) {
 	default:
 	case HDMI_MAX_FRL_RATE_PLATFORM:
-		return 0;
+		return 12000000;
 	case HDMI_MAX_FRL_RATE_3G:
 		return 3000000;
 	case HDMI_MAX_FRL_RATE_6G:

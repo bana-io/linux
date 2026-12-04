@@ -35,6 +35,8 @@ bool intel_joiner_connector_can_join(struct intel_connector *connector)
 		return intel_dp_has_joiner(intel_attached_dp(connector));
 	case DRM_MODE_CONNECTOR_HDMIA:
 	case DRM_MODE_CONNECTOR_HDMIB:
+		if (intel_attached_encoder(connector)->type == INTEL_OUTPUT_SDVO)
+			return false;
 		return intel_hdmi_has_joiner(intel_attached_hdmi(connector));
 	default:
 		return false;

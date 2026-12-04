@@ -513,10 +513,22 @@ void intel_cx0_phy_set_signal_levels(struct intel_encoder *encoder,
 			      MB_WRITE_COMMITTED);
 	}
 
+	/*
+	 * HDMI 2.1 FRL swaps main links 0 and 2 to match DP++ pinout before
+	 * port reversal; map HDMI lane index to DP lane index before deriving
+	 * CX0 lane/tx.
+	 */
+	static const u8 frl_dp_lane_map[2][4] = {
+		{ 2, 1, 0, 3 }, /* normal */
+		{ 1, 2, 3, 0 }, /* reversed */
+	};
+
 	for (ln = 0; ln < crtc_state->lane_count; ln++) {
 		int level = intel_ddi_level(encoder, crtc_state, ln);
-		int lane = ln / 2;
-		int tx = ln % 2;
+		int dp_ln = crtc_state->frl.enable ?
+			    frl_dp_lane_map[dig_port->lane_reversal][ln] : ln;
+		int lane = dp_ln / 2;
+		int tx = dp_ln % 2;
 		u8 lane_mask = lane == 0 ? INTEL_CX0_LANE0 : INTEL_CX0_LANE1;
 
 		if (!(lane_mask & owned_lane_mask))
@@ -2511,7 +2523,7 @@ static u8 intel_c20_get_dp_rate(u32 clock)
 
 static u8 intel_c20_get_hdmi_rate(u32 clock)
 {
-	if (clock >= 25175 && clock <= 600000)
+	if (!intel_hdmi_is_frl(clock) && clock >= 25175 && clock <= 600000)
 		return 0;
 
 	switch (clock) {

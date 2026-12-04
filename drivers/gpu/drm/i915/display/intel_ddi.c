@@ -588,7 +588,7 @@ intel_ddi_transcoder_func_reg_val_get(struct intel_encoder *encoder,
 		if (crtc_state->hdmi_high_tmds_clock_ratio)
 			temp |= TRANS_DDI_HIGH_TMDS_CHAR_RATE;
 		if (DISPLAY_VER(display) >= 14)
-			temp |= TRANS_DDI_PORT_WIDTH(crtc_state->lane_count);
+			temp |= DDI_PORT_WIDTH(crtc_state->lane_count);
 	} else if (intel_crtc_has_type(crtc_state, INTEL_OUTPUT_ANALOG)) {
 		temp |= TRANS_DDI_MODE_SELECT_FDI_OR_128B132B;
 		temp |= (crtc_state->fdi_lanes - 1) << 1;
@@ -3126,7 +3126,6 @@ static void intel_ddi_buf_disable(struct intel_encoder *encoder,
 {
 	struct intel_display *display = to_intel_display(encoder);
 	enum port port = encoder->port;
-	u32 val;
 
 	intel_de_rmw(display, DDI_BUF_CTL(port), DDI_BUF_CTL_ENABLE, 0);
 
@@ -3134,11 +3133,9 @@ static void intel_ddi_buf_disable(struct intel_encoder *encoder,
 		intel_wait_ddi_buf_idle(display, port);
 
 	/* Clear PORT_BUF_CTL HDMI FRL Shifter Enable to 0 */
-	if (crtc_state->frl.enable) {
-		val = intel_de_read(display, XELPDP_PORT_BUF_CTL1(display, port));
-		intel_de_write(display, XELPDP_PORT_BUF_CTL1(display, port),
-			       val & ~XELPDP_PORT_HDMI_FRL_SHFTR_EN);
-	}
+	if (crtc_state->frl.enable)
+		intel_de_rmw(display, XELPDP_PORT_BUF_CTL1(display, port),
+			     XELPDP_PORT_HDMI_FRL_SHFTR_EN, 0);
 
 	mtl_ddi_disable_d2d(encoder);
 
@@ -3617,7 +3614,7 @@ static void intel_ddi_enable_hdmi(struct intel_atomic_state *state,
 	if (DISPLAY_VER(display) >= 14) {
 		if (crtc_state->frl.enable &&
 		    intel_hdmi_start_frl(encoder, crtc_state) < 0)
-			schedule_work(&intel_connector->modeset_retry_work);
+			intel_connector_queue_modeset_retry_work(intel_connector);
 
 		intel_hdmi_frl_cfg_write(crtc_state);
 		intel_hdmi_frl_dfm_write(crtc_state);

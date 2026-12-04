@@ -437,22 +437,20 @@ EXPORT_SYMBOL(drm_scdc_disable_frl);
 int drm_scdc_get_ltp(struct i2c_adapter *adapter,
 		     enum drm_scdc_frl_ltp ltp[4])
 {
-	u8 status_flags;
+	u8 status_flags[2];
 	int ret;
 
-	ret = drm_scdc_readb(adapter, SCDC_STATUS_FLAGS_1, &status_flags);
+	BUILD_BUG_ON(SCDC_STATUS_FLAGS_2 != SCDC_STATUS_FLAGS_1 + 1);
+
+	ret = drm_scdc_read(adapter, SCDC_STATUS_FLAGS_1, status_flags,
+			    sizeof(status_flags));
 	if (ret)
 		return ret;
 
-	ltp[0] = FIELD_GET(SCDC_LN_EVEN_TRAIN_PTRN, status_flags);
-	ltp[1] = FIELD_GET(SCDC_LN_ODD_TRAIN_PTRN, status_flags);
-
-	ret = drm_scdc_readb(adapter, SCDC_STATUS_FLAGS_2, &status_flags);
-	if (ret)
-		return ret;
-
-	ltp[2] = FIELD_GET(SCDC_LN_EVEN_TRAIN_PTRN, status_flags);
-	ltp[3] = FIELD_GET(SCDC_LN_ODD_TRAIN_PTRN, status_flags);
+	ltp[0] = FIELD_GET(SCDC_LN_EVEN_TRAIN_PTRN, status_flags[0]);
+	ltp[1] = FIELD_GET(SCDC_LN_ODD_TRAIN_PTRN, status_flags[0]);
+	ltp[2] = FIELD_GET(SCDC_LN_EVEN_TRAIN_PTRN, status_flags[1]);
+	ltp[3] = FIELD_GET(SCDC_LN_ODD_TRAIN_PTRN, status_flags[1]);
 
 	return 0;
 }
