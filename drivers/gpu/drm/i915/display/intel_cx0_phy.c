@@ -2509,9 +2509,9 @@ static u8 intel_c20_get_dp_rate(u32 clock)
 	}
 }
 
-static u8 intel_c20_get_hdmi_rate(u32 clock)
+static u8 intel_c20_get_hdmi_rate(u32 clock, bool is_frl)
 {
-	if (clock >= 25175 && clock <= 600000)
+	if (!is_frl)
 		return 0;
 
 	switch (clock) {
@@ -2538,20 +2538,20 @@ static bool is_dp2(u32 clock)
 	return false;
 }
 
-static int intel_get_c20_custom_width(u32 clock, bool dp)
+static int intel_get_c20_custom_width(u32 clock, bool dp, bool is_frl)
 {
 	if (dp && is_dp2(clock))
 		return 2;
-	else if (intel_hdmi_is_frl(clock))
+	else if (!dp && is_frl)
 		return 1;
 	else
 		return 0;
 }
 
 static void intel_c20_calc_vdr_params(struct intel_c20pll_vdr_state *vdr, bool is_dp,
-				      int port_clock)
+				      bool is_frl, int port_clock)
 {
-	vdr->custom_width = intel_get_c20_custom_width(port_clock, is_dp);
+	vdr->custom_width = intel_get_c20_custom_width(port_clock, is_dp, is_frl);
 
 	vdr->serdes_rate = 0;
 	vdr->hdmi_rate = 0;
@@ -2560,10 +2560,10 @@ static void intel_c20_calc_vdr_params(struct intel_c20pll_vdr_state *vdr, bool i
 		vdr->serdes_rate = PHY_C20_IS_DP |
 				   PHY_C20_DP_RATE(intel_c20_get_dp_rate(port_clock));
 	} else {
-		if (intel_hdmi_is_frl(port_clock))
+		if (is_frl)
 			vdr->serdes_rate = PHY_C20_IS_HDMI_FRL;
 
-		vdr->hdmi_rate = intel_c20_get_hdmi_rate(port_clock);
+		vdr->hdmi_rate = intel_c20_get_hdmi_rate(port_clock, is_frl);
 	}
 }
 
@@ -2626,7 +2626,13 @@ intel_c20_pll_find_table(const struct intel_crtc_state *crtc_state,
 		return NULL;
 
 	for (i = 0; tables[i].name; i++) {
-		int clock = intel_c20pll_calc_port_clock(tables[i].c20);
+		int clock;
+
+		if (intel_crtc_has_type(crtc_state, INTEL_OUTPUT_HDMI) &&
+		    crtc_state->frl.enable != intel_hdmi_is_frl(tables[i].clock_rate))
+			continue;
+
+		clock = intel_c20pll_calc_port_clock(tables[i].c20);
 
 		drm_WARN_ON(display->drm, !intel_dpll_clock_matches(clock, tables[i].clock_rate));
 		if (intel_dpll_clock_matches(crtc_state->port_clock, clock))
@@ -2673,7 +2679,7 @@ static int intel_c20pll_calc_state(const struct intel_crtc_state *crtc_state,
 							 &hw_state->cx0pll);
 
 	/* TODO: Update SSC state for HDMI as well */
-	if (!is_dp && err)
+	if (!is_dp && !crtc_state->frl.enable && err)
 		err = intel_c20_compute_hdmi_tmds_pll(display, crtc_state->port_clock,
 						      &hw_state->cx0pll.c20);
 
@@ -2681,7 +2687,7 @@ static int intel_c20pll_calc_state(const struct intel_crtc_state *crtc_state,
 		return err;
 
 	intel_c20_calc_vdr_params(&hw_state->cx0pll.c20.vdr,
-				  is_dp, crtc_state->port_clock);
+				  is_dp, crtc_state->frl.enable, crtc_state->port_clock);
 
 	drm_WARN_ON(display->drm, is_dp != c20pll_state_is_dp(&hw_state->cx0pll.c20));
 
@@ -2938,14 +2944,16 @@ static void intel_program_port_clock_ctl(struct intel_encoder *encoder,
 
 	val |= XELPDP_FORWARD_CLOCK_UNGATE;
 
-	if (!is_dp && intel_hdmi_is_frl(port_clock))
+	bool is_frl = !is_dp && !pll_state->use_c10 &&
+		      (pll_state->c20.vdr.serdes_rate & PHY_C20_IS_HDMI_FRL);
+
+	if (is_frl)
 		val |= XELPDP_DDI_CLOCK_SELECT_PREP(display, XELPDP_DDI_CLOCK_SELECT_DIV18CLK);
 	else
 		val |= XELPDP_DDI_CLOCK_SELECT_PREP(display, XELPDP_DDI_CLOCK_SELECT_MAXPCLK);
 
-	/* TODO: HDMI FRL */
-	/* DP2.0 10G and 20G rates enable MPLLA*/
-	if (is_mplla_clock_rate(port_clock))
+	/* DP2.0 10G and 20G rates enable MPLLA; HDMI FRL uses MPLLB */
+	if (is_dp && is_mplla_clock_rate(port_clock))
 		val |= pll_state->ssc_enabled ? XELPDP_SSC_ENABLE_PLLA : 0;
 	else
 		val |= pll_state->ssc_enabled ? XELPDP_SSC_ENABLE_PLLB : 0;
