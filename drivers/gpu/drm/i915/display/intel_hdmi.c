@@ -4143,7 +4143,7 @@ intel_hdmi_frl_prepare_lts2(struct intel_encoder *encoder,
 		return false;
 
 	ret = read_poll_timeout(is_flt_ready, flt_ready,
-				flt_ready, 1000,
+				flt_ready > 0, 1000,
 				TIMEOUT_FLT_READY_MS * USEC_PER_MSEC,
 				false, adapter);
 	if (flt_ready < 0) {
@@ -4206,13 +4206,13 @@ intel_hdmi_train_lanes(struct intel_encoder *encoder,
 
 	update_flags = get_frl_update_flags(adapter);
 	if (update_flags < 0)
-		return FRL_TRAIN_STOP;
+		return FRL_TRAIN_CONTINUE;
 
 	if (!(update_flags & SCDC_FLT_UPDATE))
 		return FRL_TRAIN_CONTINUE;
 
 	if (drm_scdc_get_ltp(adapter, ltp) < 0)
-		return FRL_TRAIN_STOP;
+		return FRL_TRAIN_CONTINUE;
 
 	drm_dbg_kms(display->drm,
 		    "FRL training LTP request: [0]=0x%x [1]=0x%x [2]=0x%x [3]=0x%x\n",
@@ -4232,8 +4232,10 @@ intel_hdmi_train_lanes(struct intel_encoder *encoder,
 			clear_mask |= TRANS_HDMI_FRL_LTP(0xff, lane);
 			set_val |= TRANS_HDMI_FRL_LTP(ltp[lane], lane);
 		} else if (ltp[lane] == SCDC_FRL_CHNG_FFE &&
-			   intel_hdmi->frl.ffe_level[lane] < intel_hdmi->frl.max_ffe_level) {
-			intel_hdmi->frl.ffe_level[lane]++;
+			   intel_hdmi->frl.max_ffe_level > 0) {
+			intel_hdmi->frl.ffe_level[lane] =
+				(intel_hdmi->frl.ffe_level[lane] + 1) %
+				(intel_hdmi->frl.max_ffe_level + 1);
 			ffe_changed = true;
 			drm_dbg_kms(display->drm,
 				    "FRL lane %d TxFFE level -> %d (max %d)\n",
@@ -4273,7 +4275,7 @@ frl_train_complete_ltsp(struct intel_encoder *encoder,
 		return FRL_TRAIN_STOP;
 
 	ret = read_poll_timeout(get_frl_update_flags, update_flags,
-				update_flags < 0 ||
+				update_flags > 0 &&
 				(update_flags & (SCDC_FRL_START | SCDC_FLT_UPDATE)),
 				1000, FLT_UPDATE_TIMEOUT_MS * USEC_PER_MSEC,
 				false, adapter);
