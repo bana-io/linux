@@ -4214,6 +4214,10 @@ intel_hdmi_train_lanes(struct intel_encoder *encoder,
 	if (drm_scdc_get_ltp(adapter, ltp) < 0)
 		return FRL_TRAIN_STOP;
 
+	drm_dbg_kms(display->drm,
+		    "FRL training LTP request: [0]=0x%x [1]=0x%x [2]=0x%x [3]=0x%x\n",
+		    ltp[0], ltp[1], ltp[2], num_lanes == 4 ? ltp[3] : 0);
+
 	if (ltp[0] == ltp[1] && ltp[1] == ltp[2]) {
 		if (num_lanes == 3 || (num_lanes == 4 && ltp[2] == ltp[3])) {
 			if (ltp[0] == SCDC_FRL_NO_LTP)
@@ -4224,9 +4228,6 @@ intel_hdmi_train_lanes(struct intel_encoder *encoder,
 	}
 
 	for (lane = 0; lane < num_lanes; lane++) {
-		if (ltp[lane] == SCDC_FRL_LTP3)
-			continue;
-
 		if (ltp[lane] >= SCDC_FRL_LTP1 && ltp[lane] <= SCDC_FRL_LTP8) {
 			clear_mask |= TRANS_HDMI_FRL_LTP(0xff, lane);
 			set_val |= TRANS_HDMI_FRL_LTP(ltp[lane], lane);
@@ -4234,6 +4235,10 @@ intel_hdmi_train_lanes(struct intel_encoder *encoder,
 			   intel_hdmi->frl.ffe_level[lane] < intel_hdmi->frl.max_ffe_level) {
 			intel_hdmi->frl.ffe_level[lane]++;
 			ffe_changed = true;
+			drm_dbg_kms(display->drm,
+				    "FRL lane %d TxFFE level -> %d (max %d)\n",
+				    lane, intel_hdmi->frl.ffe_level[lane],
+				    intel_hdmi->frl.max_ffe_level);
 		}
 	}
 
@@ -4387,6 +4392,8 @@ int intel_hdmi_start_frl(struct intel_encoder *encoder,
 
 	if (intel_hdmi->frl.trained &&
 	    intel_hdmi->frl.rate_gbps >= req_rate) {
+		intel_de_rmw(display, TRANS_HDMI_FRL_CFG(display, crtc_state->cpu_transcoder),
+			     0, TRANS_HDMI_FRL_TRAINING_COMPLETE);
 		drm_dbg_kms(display->drm,
 			    "[CONNECTOR:%d:%s] FRL Already trained with rate=%d\n",
 			    connector->base.id, connector->name,
@@ -4401,10 +4408,19 @@ int intel_hdmi_start_frl(struct intel_encoder *encoder,
 					 adapter,
 					 crtc_state->frl.required_rate,
 					 crtc_state->frl.required_lanes,
-					 ffe_level))
+					 ffe_level)) {
 		status = FRL_TRAIN_STOP;
-	else
-		status = intel_hdmi_frl_train_lts3(encoder, adapter, crtc_state, ffe_level);
+	} else {
+		int retries = 3;
+
+		do {
+			status = intel_hdmi_frl_train_lts3(encoder, adapter, crtc_state, ffe_level);
+			if (status == FRL_TRAIN_RETRAIN)
+				intel_de_rmw(display,
+					     TRANS_HDMI_FRL_CFG(display, crtc_state->cpu_transcoder),
+					     TRANS_HDMI_FRL_TRAINING_COMPLETE, 0);
+		} while (status == FRL_TRAIN_RETRAIN && --retries > 0);
+	}
 
 	switch (status) {
 	case FRL_TRAINING_PASSED:
@@ -4412,9 +4428,13 @@ int intel_hdmi_start_frl(struct intel_encoder *encoder,
 		intel_hdmi->frl.rate_gbps = req_rate;
 		intel_hdmi->frl.max_ffe_level = ffe_level;
 		drm_dbg_kms(display->drm,
-			    "[CONNECTOR:%d:%s] FRL Training Passed with rate=%d\n",
+			    "[CONNECTOR:%d:%s] FRL Training Passed with rate=%d (ffe=%d,%d,%d,%d)\n",
 			    connector->base.id, connector->name,
-			    intel_hdmi->frl.rate_gbps);
+			    intel_hdmi->frl.rate_gbps,
+			    intel_hdmi->frl.ffe_level[0],
+			    intel_hdmi->frl.ffe_level[1],
+			    intel_hdmi->frl.ffe_level[2],
+			    intel_hdmi->frl.ffe_level[3]);
 		return 0;
 	case FRL_TRAIN_STOP:
 		next_rate = 0;
@@ -4434,11 +4454,19 @@ int intel_hdmi_start_frl(struct intel_encoder *encoder,
 		intel_hdmi->frl.rate_cap = next_rate;
 
 ltsl_tmds_mode:
+	/*
+	 * Always set TRAINING_COMPLETE even on failure so the transcoder
+	 * does not stall waiting for training completion and trigger vblank /
+	 * flip_done timeouts while modeset retry work re-trains at a lower rate.
+	 */
+	intel_de_rmw(display, TRANS_HDMI_FRL_CFG(display, crtc_state->cpu_transcoder),
+		     0, TRANS_HDMI_FRL_TRAINING_COMPLETE);
+
 	if (crtc_state->frl.enable && !intel_hdmi->frl.trained)
 		drm_err(display->drm,
-			"[CONNECTOR:%d:%s] FRL Training Failed with rate=%d\n",
+			"[CONNECTOR:%d:%s] FRL Training Failed with rate=%d (status=%d, next_rate=%d)\n",
 			connector->base.id, connector->name,
-			req_rate);
+			req_rate, status, next_rate);
 
 	return -EINVAL;
 }

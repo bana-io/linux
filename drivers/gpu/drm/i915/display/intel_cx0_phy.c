@@ -3244,8 +3244,21 @@ static void intel_cx0pll_enable(struct intel_encoder *encoder,
 	 * 8. Program DDI_CLK_VALFREQ to match intended DDI
 	 * clock frequency.
 	 */
-	intel_de_write(display, DDI_CLK_VALFREQ(encoder->port),
-		       intel_ddi_link_symbol_clock(encoder, port_clock));
+	{
+		bool is_dp = cx0pll_state_is_dp(pll_state);
+		bool is_frl = !is_dp && !pll_state->use_c10 &&
+			      (pll_state->c20.vdr.serdes_rate & PHY_C20_IS_HDMI_FRL);
+		int valfreq;
+
+		if (is_dp)
+			valfreq = intel_dp_link_symbol_clock(port_clock);
+		else if (is_frl)
+			valfreq = DIV_ROUND_CLOSEST(port_clock * 10, 18);
+		else
+			valfreq = port_clock;
+
+		intel_de_write(display, DDI_CLK_VALFREQ(encoder->port), valfreq);
+	}
 
 	/*
 	 * 9. Set PORT_CLOCK_CTL register PCLK PLL Request

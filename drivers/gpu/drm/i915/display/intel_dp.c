@@ -132,7 +132,8 @@ static int intel_dp_hdmi_sink_max_frl(struct intel_dp *intel_dp);
 /* Is link rate UHBR and thus 128b/132b? */
 bool intel_dp_is_uhbr(const struct intel_crtc_state *crtc_state)
 {
-	return drm_dp_is_uhbr_rate(crtc_state->port_clock);
+	return intel_crtc_has_dp_encoder(crtc_state) &&
+		drm_dp_is_uhbr_rate(crtc_state->port_clock);
 }
 
 /**
