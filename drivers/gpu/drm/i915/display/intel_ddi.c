@@ -4721,6 +4721,8 @@ static int intel_ddi_compute_config_late(struct intel_atomic_state *state,
 
 	if (intel_crtc_has_dp_encoder(crtc_state))
 		ret = intel_dp_compute_config_late(encoder, crtc_state, conn_state);
+	else if (intel_crtc_has_type(crtc_state, INTEL_OUTPUT_HDMI))
+		intel_dip_sdp_tl_compute_config_late(crtc_state);
 
 	if (ret)
 		return ret;
