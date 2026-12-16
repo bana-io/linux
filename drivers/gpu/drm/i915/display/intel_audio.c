@@ -218,11 +218,82 @@ static u32 audio_config_hdmi_pixel_clock(const struct intel_crtc_state *crtc_sta
 	return hdmi_audio_clock[i].config;
 }
 
+/* HDMI 2.1 FRL N/CTS table (Section 9.2.2, FRL char clock = lane_rate / 18) */
+struct hdmi_frl_aud_n {
+	int sample_rate;
+	int frl_rate_gbps;
+	int n;
+};
+
+static const struct hdmi_frl_aud_n hdmi_frl_aud_n_table[] = {
+	/* 3 Gbps/lane (char clock 166.667 MHz) */
+	{ 32000, 3, 4224 },
+	{ 44100, 3, 5292 },
+	{ 88200, 3, 10584 },
+	{ 176400, 3, 21168 },
+	{ 48000, 3, 5760 },
+	{ 96000, 3, 11520 },
+	{ 192000, 3, 23040 },
+	/* 6 Gbps/lane (char clock 333.333 MHz) */
+	{ 32000, 6, 4224 },
+	{ 44100, 6, 5292 },
+	{ 88200, 6, 10584 },
+	{ 176400, 6, 21168 },
+	{ 48000, 6, 5760 },
+	{ 96000, 6, 11520 },
+	{ 192000, 6, 23040 },
+	/* 8 Gbps/lane (char clock 444.444 MHz) */
+	{ 32000, 8, 4032 },
+	{ 44100, 8, 3969 },
+	{ 88200, 8, 7938 },
+	{ 176400, 8, 15876 },
+	{ 48000, 8, 6048 },
+	{ 96000, 8, 12096 },
+	{ 192000, 8, 24192 },
+	/* 10 Gbps/lane (char clock 555.556 MHz) */
+	{ 32000, 10, 4032 },
+	{ 44100, 10, 3969 },
+	{ 88200, 10, 7938 },
+	{ 176400, 10, 15876 },
+	{ 48000, 10, 6048 },
+	{ 96000, 10, 12096 },
+	{ 192000, 10, 24192 },
+	/* 12 Gbps/lane (char clock 666.667 MHz) */
+	{ 32000, 12, 4224 },
+	{ 44100, 12, 5292 },
+	{ 88200, 12, 10584 },
+	{ 176400, 12, 21168 },
+	{ 48000, 12, 5760 },
+	{ 96000, 12, 11520 },
+	{ 192000, 12, 23040 },
+};
+
+static int audio_config_hdmi_frl_get_n(const struct intel_crtc_state *crtc_state,
+				       int rate)
+{
+	int frl_rate = crtc_state->frl.required_rate;
+	int i;
+
+	if (rate <= 0)
+		rate = 48000;
+
+	for (i = 0; i < ARRAY_SIZE(hdmi_frl_aud_n_table); i++) {
+		if (rate == hdmi_frl_aud_n_table[i].sample_rate &&
+		    frl_rate == hdmi_frl_aud_n_table[i].frl_rate_gbps)
+			return hdmi_frl_aud_n_table[i].n;
+	}
+
+	return min_t(int, (128 * rate) / 1000, 0xfffff);
+}
+
 static int audio_config_hdmi_get_n(const struct intel_crtc_state *crtc_state,
 				   int rate)
 {
 	const struct hdmi_aud_ncts *hdmi_ncts_table;
 	int i, size;
+
+	if (crtc_state->frl.enable)
+		return audio_config_hdmi_frl_get_n(crtc_state, rate);
 
 	if (crtc_state->pipe_bpp == 36) {
 		hdmi_ncts_table = hdmi_aud_ncts_36bpp;
@@ -354,7 +425,8 @@ hsw_hdmi_audio_config_update(struct intel_encoder *encoder,
 	tmp &= ~AUD_CONFIG_N_VALUE_INDEX;
 	tmp &= ~AUD_CONFIG_PIXEL_CLOCK_HDMI_MASK;
 	tmp &= ~AUD_CONFIG_N_PROG_ENABLE;
-	tmp |= audio_config_hdmi_pixel_clock(crtc_state);
+	if (!crtc_state->frl.enable)
+		tmp |= audio_config_hdmi_pixel_clock(crtc_state);
 
 	n = audio_config_hdmi_get_n(crtc_state, rate);
 	if (n != 0) {
