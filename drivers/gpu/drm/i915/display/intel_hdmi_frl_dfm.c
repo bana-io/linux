@@ -85,8 +85,8 @@ static u32
 get_num_char_rc_compressible(u32 color_format, u32 bpc,
 			     u32 audio_packets_line, u32 hblank)
 {
-	u32 cfrl_free;
 	u32 kcdx100, k420;
+	u32 hblank_chars, fixed_chars;
 
 	if (color_format == DRM_OUTPUT_COLOR_FORMAT_YCBCR420)
 		k420 = 2;
@@ -98,10 +98,10 @@ get_num_char_rc_compressible(u32 color_format, u32 bpc,
 	else
 		kcdx100 = (100 * bpc) / 8;
 
-	cfrl_free = max(((hblank * kcdx100) / (100 * k420) - 32 * audio_packets_line - 7),
-			U32_MIN);
+	hblank_chars = (hblank * kcdx100) / (100 * k420);
+	fixed_chars = 32 * audio_packets_line + 7;
 
-	return cfrl_free;
+	return hblank_chars > fixed_chars ? hblank_chars - fixed_chars : 0;
 }
 
 /*
@@ -121,9 +121,9 @@ get_num_char_compression_savings(u32 cfrl_free)
 	 * • HSYNC trail edge not aligned to the RC Compression
 	 */
 	const u32 cfrl_margin = 4;
-	u32 cfrl_savings = max(((7 * cfrl_free) / 8) - cfrl_margin, U32_MIN);
+	u32 raw_savings = (7 * cfrl_free) / 8;
 
-	return cfrl_savings;
+	return raw_savings > cfrl_margin ? raw_savings - cfrl_margin : 0;
 }
 
 static u32
@@ -182,8 +182,8 @@ get_tactive_min(u32 num_lanes, u32 tribyte_active,
 	efficiency_k = EFFICIENCY_MULTIPLIER - overhead_max_k;
 	effective_rate_kbps = mult_frac(rate_kbps, efficiency_k, EFFICIENCY_MULTIPLIER);
 
-	return div_u64(mul_u32_u32(FRL_TIMING_NS_MULTIPLIER, active_bytes),
-		       effective_rate_kbps) / 1000;
+	return div_u64(div_u64(mul_u32_u32(FRL_TIMING_NS_MULTIPLIER, active_bytes),
+			       effective_rate_kbps), 1000);
 }
 
 /*
@@ -201,8 +201,8 @@ get_tblank_min(u32 num_lanes, u32 tribyte_blank,
 	efficiency_k = EFFICIENCY_MULTIPLIER - overhead_max_k;
 	effective_rate_kbps = mult_frac(rate_kbps, efficiency_k, EFFICIENCY_MULTIPLIER);
 
-	return div_u64(mul_u32_u32(FRL_TIMING_NS_MULTIPLIER, blank_bytes),
-		       effective_rate_kbps) / 1000;
+	return div_u64(div_u64(mul_u32_u32(FRL_TIMING_NS_MULTIPLIER, blank_bytes),
+			       effective_rate_kbps), 1000);
 }
 
 /* Collect link characteristics */
@@ -219,8 +219,8 @@ compute_link_characteristics(struct intel_hdmi_frl_dfm *frl_dfm)
 	line_width = frl_dfm->config.hactive + frl_dfm->config.hblank;
 
 	frl_dfm->params.line_time_ns =
-		div_u64(mul_u32_u32(FRL_TIMING_NS_MULTIPLIER, line_width),
-			frl_dfm->params.pixel_clock_max_khz) / 1000;
+		div_u64(div_u64(mul_u32_u32(FRL_TIMING_NS_MULTIPLIER, line_width),
+				frl_dfm->params.pixel_clock_max_khz), 1000);
 
 	/* Determine the worst-case slow FRL Bit Rate in kbps*/
 	frl_bit_rate_min_kbps =
@@ -281,8 +281,8 @@ compute_audio_hblank_min(struct intel_hdmi_frl_dfm *frl_dfm)
 	 * number of audio packets needed during Hblank
 	 */
 	frl_dfm->params.num_audio_pkts_line =
-		DIV_ROUND_UP(audio_pkt_rate * frl_dfm->params.line_time_ns,
-			     FRL_TIMING_NS_MULTIPLIER);
+		DIV_ROUND_UP_ULL(mul_u32_u32(audio_pkt_rate, frl_dfm->params.line_time_ns),
+				 FRL_TIMING_NS_MULTIPLIER);
 
 	/*
 	 * Minimum required Hblank assuming no Control Period RC Compression

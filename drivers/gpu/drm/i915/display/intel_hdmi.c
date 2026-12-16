@@ -2081,10 +2081,14 @@ intel_hdmi_frl_mode_clock_valid(struct intel_connector *connector,
 {
 	struct intel_hdmi *hdmi = intel_attached_hdmi(connector);
 	struct intel_hdmi_frl_dfm frl_dfm = {};
-	int max_rate = hdmi->max_frl_rate;
+	int max_rate = dsc ? min(hdmi->max_dsc_frl_rate, hdmi->frl.rate_cap) :
+			     min(hdmi->max_frl_rate, hdmi->frl.rate_cap);
 	int lanes = max_rate < 24 ? 3 : 4;
 	int port_clock;
 	bool ret;
+
+	if (max_rate <= 0)
+		return MODE_CLOCK_HIGH;
 
 	frl_dfm.config.pixel_clock_nominal_khz = mode->clock;
 	frl_dfm.config.hactive = mode->hdisplay;
@@ -2569,6 +2573,8 @@ compute_frl_mn(struct intel_crtc_state *crtc_state, u32 ftb_avg_k)
 	ftb_avg = (u64)ftb_avg_k * 1000;
 	div_18_clk = mult_frac(1000000000, crtc_state->frl.required_rate, 18);
 	gcd_val = gcd(ftb_avg, div_18_clk);
+	if (!gcd_val)
+		return;
 
 	link_m = DIV_ROUND_UP_ULL(ftb_avg, gcd_val);
 	link_n = DIV_ROUND_UP_ULL(div_18_clk, gcd_val);
@@ -2605,7 +2611,7 @@ intel_hdmi_dsc_compute_config(struct intel_encoder *encoder,
 	struct drm_dsc_config *vdsc_cfg = &crtc_state->dsc.config;
 	int ret;
 
-	if (!intel_hdmi_sink_supports_dsc(intel_connector))
+	if (!intel_connector || !intel_hdmi_sink_supports_dsc(intel_connector))
 		return -EINVAL;
 
 	if (!frl_dfm->config.target_bpp_16 || !frl_dfm->config.slice_width)
@@ -2648,13 +2654,20 @@ intel_hdmi_can_support_frl_mode_with_dsc(struct intel_hdmi *intel_hdmi,
 {
 	const struct drm_display_mode *adjusted_mode = &crtc_state->hw.adjusted_mode;
 	struct intel_connector *intel_connector = intel_hdmi->attached_connector;
-	struct drm_connector *connector = &intel_connector->base;
-	int hdmi_max_chunk_bytes = connector->display_info.hdmi.dsc_cap.total_chunk_kbytes * 1024;
-	bool hdmi_all_bpp = connector->display_info.hdmi.dsc_cap.all_bpp;
+	struct drm_connector *connector;
+	int hdmi_max_chunk_bytes;
+	bool hdmi_all_bpp;
 	struct intel_dsc_slice_config slice_config;
 	int slice_count, slice_width;
 	int src_frc_bpp, bpp, bpp_x16, max_dsc_bpp, min_dsc_bpp;
 	u8 bpc;
+
+	if (!intel_connector)
+		return false;
+
+	connector = &intel_connector->base;
+	hdmi_max_chunk_bytes = connector->display_info.hdmi.dsc_cap.total_chunk_kbytes * 1024;
+	hdmi_all_bpp = connector->display_info.hdmi.dsc_cap.all_bpp;
 
 	if (!intel_hdmi_dsc_get_slice_config(intel_hdmi, adjusted_mode,
 					     crtc_state->output_format,
@@ -2663,6 +2676,8 @@ intel_hdmi_can_support_frl_mode_with_dsc(struct intel_hdmi *intel_hdmi,
 		return false;
 
 	slice_count = intel_dsc_line_slice_count(&slice_config);
+	if (slice_count <= 0)
+		return false;
 	slice_width = adjusted_mode->hdisplay / slice_count;
 
 	/*
@@ -2744,10 +2759,16 @@ intel_hdmi_compute_frl_config(struct intel_encoder *encoder,
 	struct intel_hdmi *intel_hdmi = enc_to_intel_hdmi(encoder);
 	struct intel_display *display = to_intel_display(crtc_state);
 	struct drm_display_mode *adjusted_mode = &crtc_state->hw.adjusted_mode;
-	int max_rate = intel_hdmi->max_frl_rate;
+	int max_rate = dsc ? min(intel_hdmi->max_dsc_frl_rate, intel_hdmi->frl.rate_cap) :
+			     min(intel_hdmi->max_frl_rate, intel_hdmi->frl.rate_cap);
 	bool can_support_frl_mode = false;
 	int i;
 	int ret;
+
+	if (max_rate <= 0) {
+		memset(&crtc_state->frl, 0, sizeof(crtc_state->frl));
+		return -EINVAL;
+	}
 
 	/* Fill mode related input params */
 	frl_dfm.config.pixel_clock_nominal_khz = adjusted_mode->clock;
@@ -2825,8 +2846,11 @@ intel_hdmi_compute_frl_config(struct intel_encoder *encoder,
 			    crtc_state->frl.hcactive_tb, crtc_state->frl.hctotal_tb);
 
 		ret = intel_hdmi_dsc_compute_config(encoder, crtc_state, &frl_dfm);
-		if (ret)
+		if (ret) {
+			memset(&crtc_state->frl, 0, sizeof(crtc_state->frl));
+			memset(&crtc_state->dsc, 0, sizeof(crtc_state->dsc));
 			return ret;
+		}
 	}
 
 	/*
@@ -2843,22 +2867,43 @@ intel_hdmi_compute_frl_config(struct intel_encoder *encoder,
 }
 
 static int
-_intel_hdmi_compute_frl_clock(struct intel_encoder *encoder,
-			      struct intel_crtc_state *crtc_state,
-			      bool dsc)
+intel_hdmi_max_possible_bpc(const struct intel_crtc_state *crtc_state,
+			    int pipe_bpp)
 {
-	struct intel_hdmi *hdmi = enc_to_intel_hdmi(encoder);
-	int max_bpc = max(crtc_state->pipe_bpp / 3, 8);
-	int port_clock;
+	int max_bpc = max(pipe_bpp / 3, 8);
 	int bpc;
 
 	for (bpc = max_bpc; bpc >= 8; bpc -= 2) {
+		if (hdmi_bpc_possible(crtc_state, bpc))
+			return bpc;
+	}
+
+	return 8;
+}
+
+static int
+_intel_hdmi_compute_frl_clock(struct intel_encoder *encoder,
+			      struct intel_crtc_state *crtc_state,
+			      bool dsc, int min_bpc)
+{
+	struct intel_hdmi *hdmi = enc_to_intel_hdmi(encoder);
+	int orig_pipe_bpp = crtc_state->pipe_bpp;
+	int max_bpc = max(orig_pipe_bpp / 3, 8);
+	int port_clock;
+	int bpc;
+
+	min_bpc = max(min_bpc, 8);
+
+	for (bpc = max_bpc; bpc >= min_bpc; bpc -= 2) {
 		int ret;
 
 		if (!hdmi_bpc_possible(crtc_state, bpc))
 			continue;
 
 		crtc_state->pipe_bpp = bpc * 3;
+		memset(&crtc_state->frl, 0, sizeof(crtc_state->frl));
+		if (dsc)
+			memset(&crtc_state->dsc, 0, sizeof(crtc_state->dsc));
 
 		ret = intel_hdmi_compute_frl_config(encoder, crtc_state, dsc);
 		if (ret)
@@ -2873,6 +2918,11 @@ _intel_hdmi_compute_frl_clock(struct intel_encoder *encoder,
 		}
 	}
 
+	crtc_state->pipe_bpp = orig_pipe_bpp;
+	memset(&crtc_state->frl, 0, sizeof(crtc_state->frl));
+	if (dsc)
+		memset(&crtc_state->dsc, 0, sizeof(crtc_state->dsc));
+
 	return -EINVAL;
 }
 
@@ -2885,6 +2935,7 @@ intel_hdmi_compute_clock_for_joined_pipes(struct intel_encoder *encoder,
 	int num_joined_pipes = intel_crtc_num_joined_pipes(crtc_state);
 	const struct drm_display_mode *adjusted_mode =
 		&crtc_state->hw.adjusted_mode;
+	int orig_pipe_bpp = crtc_state->pipe_bpp;
 	bool dsc_needed = false;
 	int dsc_slice_count;
 	int ret;
@@ -2893,13 +2944,17 @@ intel_hdmi_compute_clock_for_joined_pipes(struct intel_encoder *encoder,
 		dsc_needed = true;
 
 	if (!dsc_needed) {
-		ret = _intel_hdmi_compute_frl_clock(encoder, crtc_state, false);
+		ret = _intel_hdmi_compute_frl_clock(encoder, crtc_state, false, 8);
 		if (ret || !intel_dp_dotclk_valid(display,
 						  adjusted_mode->crtc_clock,
 						  adjusted_mode->crtc_htotal,
 						  0,
-						  num_joined_pipes))
+						  num_joined_pipes)) {
+			crtc_state->pipe_bpp = orig_pipe_bpp;
+			memset(&crtc_state->frl, 0, sizeof(crtc_state->frl));
+			crtc_state->port_clock = 0;
 			dsc_needed = true;
+		}
 	}
 
 	if (dsc_needed) {
@@ -2911,18 +2966,25 @@ intel_hdmi_compute_clock_for_joined_pipes(struct intel_encoder *encoder,
 		if (!intel_hdmi_dsc_supports_format(connector, crtc_state->output_format))
 			return -EINVAL;
 
-		ret = _intel_hdmi_compute_frl_clock(encoder, crtc_state, true);
+		crtc_state->pipe_bpp = orig_pipe_bpp;
+		ret = _intel_hdmi_compute_frl_clock(encoder, crtc_state, true, 8);
 		if (ret < 0)
 			return ret;
 
 		dsc_slice_count = intel_dsc_line_slice_count(&crtc_state->dsc.slice_config);
 
-		if (!intel_dp_dotclk_valid(display,
+		if (dsc_slice_count <= 0 ||
+		    !intel_dp_dotclk_valid(display,
 					   adjusted_mode->crtc_clock,
 					   adjusted_mode->crtc_htotal,
 					   dsc_slice_count,
-					   num_joined_pipes))
+					   num_joined_pipes)) {
+			crtc_state->pipe_bpp = orig_pipe_bpp;
+			memset(&crtc_state->frl, 0, sizeof(crtc_state->frl));
+			memset(&crtc_state->dsc, 0, sizeof(crtc_state->dsc));
+			crtc_state->port_clock = 0;
 			return -EINVAL;
+		}
 	}
 
 	return 0;
@@ -2937,24 +2999,32 @@ intel_hdmi_compute_frl_clock(struct intel_encoder *encoder,
 	struct intel_crtc *crtc = to_intel_crtc(crtc_state->uapi.crtc);
 	const struct drm_display_mode *adjusted_mode =
 		&crtc_state->hw.adjusted_mode;
+	int orig_pipe_bpp = crtc_state->pipe_bpp;
 	int num_joined_pipes;
 	int ret = -EINVAL;
+
+	if (!crtc)
+		return -EINVAL;
 
 	for_each_joiner_candidate(connector, adjusted_mode, num_joined_pipes) {
 		if (!(intel_joiner_valid_primary_pipe_mask(display, num_joined_pipes) & BIT(crtc->pipe)))
 			continue;
 
+		crtc_state->joiner_pipes = 0;
 		if (num_joined_pipes > 1)
 			crtc_state->joiner_pipes = GENMASK(crtc->pipe + num_joined_pipes - 1,
 							   crtc->pipe);
+		crtc_state->pipe_bpp = orig_pipe_bpp;
 		ret = intel_hdmi_compute_clock_for_joined_pipes(encoder, crtc_state, connector);
 
 		if (ret == 0)
 			break;
 	}
 
-	if (ret < 0)
+	if (ret < 0) {
 		crtc_state->joiner_pipes = 0;
+		crtc_state->pipe_bpp = orig_pipe_bpp;
+	}
 
 	return ret;
 }
@@ -3194,21 +3264,108 @@ int intel_hdmi_compute_config(struct intel_encoder *encoder,
 	if (!intel_link_bw_compute_pipe_bpp(pipe_config))
 		return -EINVAL;
 
-	if (HAS_HDMI_FRL(display) &&
+	if (intel_hdmi_can_support_frl(intel_hdmi) &&
 	    intel_bios_hdmi_max_frl_rate(encoder->devdata) &&
-	    intel_hdmi->has_sink_hdmi_21)
+	    intel_hdmi->frl.rate_cap > 0)
 		enable_frl = true;
 
-	ret = intel_hdmi_compute_formats(encoder, pipe_config, conn_state, false);
+	if (!enable_frl) {
+		ret = intel_hdmi_compute_formats(encoder, pipe_config, conn_state, false);
+	} else {
+		const struct drm_display_info *info = &connector->base.display_info;
+		int orig_pipe_bpp = pipe_config->pipe_bpp;
+		bool use_frl = false;
 
-	if (ret && enable_frl) {
+		/*
+		 * On HDMI 2.1 links, avoid silently falling back to TMDS
+		 * YCbCr 4:2:0 or a lower bpc when FRL can deliver RGB 4:4:4
+		 * at a higher bpc.
+		 */
+		if (!drm_mode_is_420_only(info, adjusted_mode)) {
+			bool have_tmds_rgb = false;
+			int tmds_pipe_bpp = 0;
+			int tmds_port_clock = 0;
+			int target_rgb_bpc;
+
+			ret = intel_hdmi_compute_output_format(encoder, pipe_config,
+							       connector, true,
+							       INTEL_OUTPUT_FORMAT_RGB,
+							       false);
+			if (ret == 0) {
+				have_tmds_rgb = true;
+				tmds_pipe_bpp = pipe_config->pipe_bpp;
+				tmds_port_clock = pipe_config->port_clock;
+
+				target_rgb_bpc = intel_hdmi_max_possible_bpc(pipe_config,
+									     orig_pipe_bpp);
+				if (pipe_config->pipe_bpp >= target_rgb_bpc * 3)
+					/* TMDS supports RGB 4:4:4 at full bpc */
+					goto format_done;
+			}
+
+			/* Try FRL RGB 4:4:4 before lowering bpc or falling back to 4:2:0 */
+			pipe_config->pipe_bpp = orig_pipe_bpp;
+			pipe_config->port_clock = 0;
+			pipe_config->joiner_pipes = 0;
+			memset(&pipe_config->frl, 0, sizeof(pipe_config->frl));
+			memset(&pipe_config->dsc, 0, sizeof(pipe_config->dsc));
+
+			ret = intel_hdmi_compute_output_format(encoder, pipe_config,
+							       connector, true,
+							       INTEL_OUTPUT_FORMAT_RGB,
+							       true);
+			if (ret == 0 && pipe_config->frl.required_lanes > 0 &&
+			    (!have_tmds_rgb || pipe_config->pipe_bpp > tmds_pipe_bpp)) {
+				use_frl = true;
+				goto format_done;
+			}
+
+			/* FRL RGB did not improve on TMDS RGB; restore TMDS RGB if valid */
+			if (have_tmds_rgb) {
+				pipe_config->sink_format = INTEL_OUTPUT_FORMAT_RGB;
+				pipe_config->output_format = INTEL_OUTPUT_FORMAT_RGB;
+				pipe_config->pipe_bpp = tmds_pipe_bpp;
+				pipe_config->port_clock = tmds_port_clock;
+				pipe_config->joiner_pipes = 0;
+				memset(&pipe_config->frl, 0, sizeof(pipe_config->frl));
+				memset(&pipe_config->dsc, 0, sizeof(pipe_config->dsc));
+				ret = 0;
+				goto format_done;
+			}
+		}
+
+		/*
+		 * Mode is 4:2:0-only or RGB 4:4:4 failed on both TMDS and FRL:
+		 * try full FRL format negotiation, then fall back to TMDS.
+		 */
+		pipe_config->pipe_bpp = orig_pipe_bpp;
+		pipe_config->port_clock = 0;
+		pipe_config->joiner_pipes = 0;
+		memset(&pipe_config->frl, 0, sizeof(pipe_config->frl));
+		memset(&pipe_config->dsc, 0, sizeof(pipe_config->dsc));
+
 		ret = intel_hdmi_compute_formats(encoder, pipe_config, conn_state, true);
-		drm_dbg_kms(display->drm,
-			    "Enabling FRL mode with lanes = %d rate = %d\n",
-			    pipe_config->frl.required_lanes,
-			    pipe_config->frl.required_rate);
-		pipe_config->frl.enable = true;
-		lane_count = pipe_config->frl.required_lanes;
+		if (ret == 0 && pipe_config->frl.required_lanes > 0) {
+			use_frl = true;
+		} else {
+			pipe_config->pipe_bpp = orig_pipe_bpp;
+			pipe_config->port_clock = 0;
+			pipe_config->joiner_pipes = 0;
+			memset(&pipe_config->frl, 0, sizeof(pipe_config->frl));
+			memset(&pipe_config->dsc, 0, sizeof(pipe_config->dsc));
+			ret = intel_hdmi_compute_formats(encoder, pipe_config,
+							 conn_state, false);
+		}
+
+format_done:
+		if (ret == 0 && use_frl) {
+			drm_dbg_kms(display->drm,
+				    "Enabling FRL mode with lanes = %d rate = %d\n",
+				    pipe_config->frl.required_lanes,
+				    pipe_config->frl.required_rate);
+			pipe_config->frl.enable = true;
+			lane_count = pipe_config->frl.required_lanes;
+		}
 	}
 
 	if (ret) {
@@ -4413,15 +4570,45 @@ void intel_hdmi_prepare_for_frl_mode(const struct intel_crtc_state *crtc_state)
 	intel_de_write(display, TRANS_HDMI_FRL_TRAIN(display, trans), write_buf);
 }
 
+static struct i2c_adapter *intel_hdmi_frl_get_ddc(struct intel_encoder *encoder)
+{
+	struct intel_hdmi *intel_hdmi = enc_to_intel_hdmi(encoder);
+
+	if (!intel_hdmi->attached_connector)
+		return NULL;
+
+	return intel_hdmi->attached_connector->base.ddc;
+}
+
+#define SCDC_FRL_I2C_RETRIES 5
+
+static bool intel_hdmi_scdc_is_transient_err(int ret)
+{
+	return ret == -ENXIO || ret == -EAGAIN || ret == -ETIMEDOUT;
+}
+
+#define scdc_frl_retry(expr) ({						\
+	int __ret, __attempt;						\
+	for (__attempt = 0; __attempt < SCDC_FRL_I2C_RETRIES; __attempt++) { \
+		__ret = (expr);						\
+		if (!intel_hdmi_scdc_is_transient_err(__ret) ||		\
+		    __attempt + 1 == SCDC_FRL_I2C_RETRIES)		\
+			break;						\
+		usleep_range(1000, 2000);				\
+	}								\
+	__ret;								\
+})
+
 static int is_flt_ready(struct intel_encoder *encoder)
 {
-	struct intel_display *display = to_intel_display(encoder);
-	struct i2c_adapter *adapter =
-		intel_gmbus_get_adapter(display, intel_hdmi_ddc_pin(encoder));
+	struct i2c_adapter *adapter = intel_hdmi_frl_get_ddc(encoder);
 	u8 status_flags;
 	int ret;
 
-	ret = drm_scdc_read_status_flags(adapter, &status_flags);
+	if (!adapter)
+		return -ENODEV;
+
+	ret = scdc_frl_retry(drm_scdc_read_status_flags(adapter, &status_flags));
 	if (ret)
 		return ret;
 
@@ -4430,13 +4617,14 @@ static int is_flt_ready(struct intel_encoder *encoder)
 
 static int get_frl_update_flags(struct intel_encoder *encoder)
 {
-	struct intel_display *display = to_intel_display(encoder);
-	struct i2c_adapter *adapter =
-		intel_gmbus_get_adapter(display, intel_hdmi_ddc_pin(encoder));
+	struct i2c_adapter *adapter = intel_hdmi_frl_get_ddc(encoder);
 	u8 update_flags;
 	int ret;
 
-	ret = drm_scdc_read_update_flags(adapter, &update_flags);
+	if (!adapter)
+		return -ENODEV;
+
+	ret = scdc_frl_retry(drm_scdc_read_update_flags(adapter, &update_flags));
 	if (ret)
 		return ret;
 
@@ -4445,11 +4633,24 @@ static int get_frl_update_flags(struct intel_encoder *encoder)
 
 static int clear_scdc_update_flags(struct intel_encoder *encoder, u8 flags)
 {
-	struct intel_display *display = to_intel_display(encoder);
-	struct i2c_adapter *adapter =
-		intel_gmbus_get_adapter(display, intel_hdmi_ddc_pin(encoder));
+	struct i2c_adapter *adapter = intel_hdmi_frl_get_ddc(encoder);
 
-	return drm_scdc_clear_update_flags(adapter, flags);
+	if (!adapter)
+		return -ENODEV;
+
+	return scdc_frl_retry(drm_scdc_clear_update_flags(adapter, flags));
+}
+
+static void intel_hdmi_frl_ltsl(struct intel_encoder *encoder,
+				const struct intel_crtc_state *crtc_state)
+{
+	struct i2c_adapter *adapter = intel_hdmi_frl_get_ddc(encoder);
+
+	if (!adapter)
+		return;
+
+	scdc_frl_retry(drm_scdc_disable_frl(adapter));
+	clear_scdc_update_flags(encoder, SCDC_FLT_UPDATE);
 }
 
 static bool
@@ -4460,34 +4661,78 @@ intel_hdmi_frl_prepare_lts2(struct intel_encoder *encoder,
 {
 #define TIMEOUT_FLT_READY_MS 250
 	struct intel_display *display = to_intel_display(encoder);
-	struct i2c_adapter *adapter =
-		intel_gmbus_get_adapter(display, intel_hdmi_ddc_pin(encoder));
+	struct intel_hdmi *intel_hdmi = enc_to_intel_hdmi(encoder);
+	struct drm_connector *connector = &intel_hdmi->attached_connector->base;
+	struct i2c_adapter *adapter = intel_hdmi_frl_get_ddc(encoder);
+	u8 sink_version = 0, config1 = 0, status_flags = 0;
 	int flt_ready;
 	int ret;
 
-	if (!frl_rate || !frl_lanes)
+	if (!frl_rate || !frl_lanes || !adapter) {
+		drm_err(display->drm,
+			"[CONNECTOR:%d:%s] FRL LTS:2 invalid params (rate=%d lanes=%d ddc=%s)\n",
+			connector->base.id, connector->name,
+			frl_rate, frl_lanes, adapter ? "ok" : "null");
 		return false;
+	}
+
+	/*
+	 * Ensure any previous FRL rate setting is cleared before starting
+	 * fresh LTS:1/LTS:2 handshaking.
+	 */
+	if (scdc_frl_retry(drm_scdc_readb(adapter, SCDC_CONFIG_1, &config1)) == 0 &&
+	    (config1 & SCDC_FRL_RATE)) {
+		scdc_frl_retry(drm_scdc_disable_frl(adapter));
+		clear_scdc_update_flags(encoder, SCDC_FLT_UPDATE);
+	}
+
+	/*
+	 * HDMI 2.1 Section 6.4.3.1 (LTS:1): Source reads Sink Version and
+	 * writes Source Version = 1 before polling FLT_ready.
+	 */
+	ret = scdc_frl_retry(drm_scdc_readb(adapter, SCDC_SINK_VERSION,
+					    &sink_version));
+	if (ret < 0) {
+		drm_err(display->drm,
+			"[CONNECTOR:%d:%s] FRL LTS:1 failed to read SCDC_SINK_VERSION: %d\n",
+			connector->base.id, connector->name, ret);
+		return false;
+	}
+
+	ret = scdc_frl_retry(drm_scdc_writeb(adapter, SCDC_SOURCE_VERSION, 1));
+	if (ret < 0) {
+		drm_err(display->drm,
+			"[CONNECTOR:%d:%s] FRL LTS:1 failed to write SCDC_SOURCE_VERSION: %d\n",
+			connector->base.id, connector->name, ret);
+		return false;
+	}
 
 	ret = read_poll_timeout(is_flt_ready, flt_ready,
-				flt_ready, 1000,
-				TIMEOUT_FLT_READY_MS * USEC_PER_MSEC,
+				flt_ready > 0 ||
+				(flt_ready < 0 &&
+				 !intel_hdmi_scdc_is_transient_err(flt_ready)),
+				2000, TIMEOUT_FLT_READY_MS * USEC_PER_MSEC,
 				false, encoder);
 	if (flt_ready < 0) {
-		drm_dbg_kms(display->drm,
-			    "Failed to read SCDC status flags: %d\n", flt_ready);
+		drm_err(display->drm,
+			"[CONNECTOR:%d:%s] FRL LTS:2 failed to read SCDC status flags: %d\n",
+			connector->base.id, connector->name, flt_ready);
 		return false;
 	}
 	if (ret) {
-		drm_dbg_kms(display->drm,
-			    "HDMI sink not ready for FRL in %d\n",
-			    TIMEOUT_FLT_READY_MS);
+		scdc_frl_retry(drm_scdc_read_status_flags(adapter, &status_flags));
+		drm_err(display->drm,
+			"[CONNECTOR:%d:%s] FRL LTS:2 sink not ready after %d ms (sink_ver=%u status_flags=0x%02x)\n",
+			connector->base.id, connector->name,
+			TIMEOUT_FLT_READY_MS, sink_version, status_flags);
 		return false;
 	}
 
 	ret = get_frl_update_flags(encoder);
 	if (ret < 0) {
-		drm_dbg_kms(display->drm,
-			    "Failed to read SCDC update flags: %d\n", ret);
+		drm_err(display->drm,
+			"[CONNECTOR:%d:%s] FRL LTS:2 failed to read SCDC update flags: %d\n",
+			connector->base.id, connector->name, ret);
 		return false;
 	}
 	if (ret & SCDC_FLT_UPDATE)
@@ -4496,13 +4741,23 @@ intel_hdmi_frl_prepare_lts2(struct intel_encoder *encoder,
 	/* ffe_level[] was cleared by intel_hdmi_reset_frl_config(). */
 	encoder->set_signal_levels(encoder, crtc_state);
 
-	if (drm_scdc_config_frl(adapter, frl_rate, frl_lanes, ffe_level) < 0) {
-		drm_dbg_kms(display->drm,
-			    "Failed to write SCDC config regs for FRL\n");
+	ret = scdc_frl_retry(drm_scdc_config_frl(adapter, frl_rate, frl_lanes,
+						 ffe_level));
+	if (ret < 0) {
+		drm_err(display->drm,
+			"[CONNECTOR:%d:%s] FRL LTS:2 failed to write SCDC_CONFIG_1 (rate=%d lanes=%d ffe=%d): %d\n",
+			connector->base.id, connector->name,
+			frl_rate, frl_lanes, ffe_level, ret);
 		return false;
 	}
 
-	return flt_ready;
+	/*
+	 * Give the sink time to settle after SCDC_CONFIG_1 is written before
+	 * polling LTS:3 SCDC registers.
+	 */
+	usleep_range(2000, 3000);
+
+	return true;
 }
 
 enum frl_lt_status {
@@ -4516,11 +4771,12 @@ enum frl_lt_status {
 static int get_link_training_patterns(struct intel_encoder *encoder,
 				      enum drm_scdc_frl_ltp ltp[4])
 {
-	struct intel_display *display = to_intel_display(encoder);
-	struct i2c_adapter *adapter =
-		intel_gmbus_get_adapter(display, intel_hdmi_ddc_pin(encoder));
+	struct i2c_adapter *adapter = intel_hdmi_frl_get_ddc(encoder);
 
-	return drm_scdc_get_ltp(adapter, ltp);
+	if (!adapter)
+		return -ENODEV;
+
+	return scdc_frl_retry(drm_scdc_get_ltp(adapter, ltp));
 }
 
 static enum frl_lt_status
@@ -4530,23 +4786,43 @@ intel_hdmi_train_lanes(struct intel_encoder *encoder,
 {
 	struct intel_display *display = to_intel_display(encoder);
 	struct intel_hdmi *intel_hdmi = enc_to_intel_hdmi(encoder);
+	struct drm_connector *connector = &intel_hdmi->attached_connector->base;
 	enum transcoder trans = crtc_state->cpu_transcoder;
 	int num_lanes = crtc_state->frl.required_lanes;
 	enum drm_scdc_frl_ltp ltp[4];
 	bool ffe_changed = false;
-	u32 write_buf = 0;
+	u32 write_buf;
 	int update_flags;
 	int lane;
+	int ret;
 
 	update_flags = get_frl_update_flags(encoder);
-	if (update_flags < 0)
+	if (update_flags < 0) {
+		if (intel_hdmi_scdc_is_transient_err(update_flags))
+			return FRL_TRAIN_CONTINUE;
+		drm_err(display->drm,
+			"[CONNECTOR:%d:%s] FRL LTS:3 failed to read update flags: %d\n",
+			connector->base.id, connector->name, update_flags);
 		return FRL_TRAIN_STOP;
+	}
 
 	if (!(update_flags & SCDC_FLT_UPDATE))
 		return FRL_TRAIN_CONTINUE;
 
-	if (get_link_training_patterns(encoder, ltp) < 0)
+	ret = get_link_training_patterns(encoder, ltp);
+	if (ret < 0) {
+		if (intel_hdmi_scdc_is_transient_err(ret))
+			return FRL_TRAIN_CONTINUE;
+		drm_err(display->drm,
+			"[CONNECTOR:%d:%s] FRL LTS:3 failed to read LTPs: %d\n",
+			connector->base.id, connector->name, ret);
 		return FRL_TRAIN_STOP;
+	}
+
+	drm_dbg_kms(display->drm,
+		    "[CONNECTOR:%d:%s] FRL LTS:3 LTP request: [0]=0x%x [1]=0x%x [2]=0x%x [3]=0x%x\n",
+		    connector->base.id, connector->name,
+		    ltp[0], ltp[1], ltp[2], ltp[3]);
 
 	if (ltp[0] == ltp[1] && ltp[1] == ltp[2]) {
 		if (num_lanes == 3 || (num_lanes == 4 && ltp[2] == ltp[3])) {
@@ -4557,25 +4833,48 @@ intel_hdmi_train_lanes(struct intel_encoder *encoder,
 		}
 	}
 
+	write_buf = intel_de_read(display, TRANS_HDMI_FRL_TRAIN(display, trans));
+
 	for (lane = 0; lane < num_lanes; lane++) {
 		if (ltp[lane] == SCDC_FRL_LTP3)
 			continue;
 
 		if (ltp[lane] >= SCDC_FRL_LTP1 && ltp[lane] <= SCDC_FRL_LTP8) {
+			write_buf &= ~(0xffu << (lane * 8));
 			write_buf |= TRANS_HDMI_FRL_LTP(ltp[lane], lane);
 		} else if (ltp[lane] == SCDC_FRL_CHNG_FFE &&
-			   intel_hdmi->frl.ffe_level[lane] < intel_hdmi->frl.max_ffe_level) {
+			   intel_hdmi->frl.max_ffe_level > 0) {
 			intel_hdmi->frl.ffe_level[lane]++;
+			if (intel_hdmi->frl.ffe_level[lane] > intel_hdmi->frl.max_ffe_level)
+				intel_hdmi->frl.ffe_level[lane] = 0;
 			ffe_changed = true;
 		}
 	}
 
+	if (ffe_changed) {
+		drm_dbg_kms(display->drm,
+			    "[CONNECTOR:%d:%s] FRL LTS:3 updating TxFFE -> [%u, %u, %u, %u]\n",
+			    connector->base.id, connector->name,
+			    intel_hdmi->frl.ffe_level[0], intel_hdmi->frl.ffe_level[1],
+			    intel_hdmi->frl.ffe_level[2], intel_hdmi->frl.ffe_level[3]);
+		encoder->set_signal_levels(encoder, crtc_state);
+	}
+
 	intel_de_write(display, TRANS_HDMI_FRL_TRAIN(display, trans), write_buf);
 
-	if (ffe_changed)
-		encoder->set_signal_levels(encoder, crtc_state);
-
-	clear_scdc_update_flags(encoder, SCDC_FLT_UPDATE);
+	ret = clear_scdc_update_flags(encoder, SCDC_FLT_UPDATE);
+	if (ret < 0) {
+		if (intel_hdmi_scdc_is_transient_err(ret)) {
+			drm_dbg_kms(display->drm,
+				    "[CONNECTOR:%d:%s] FRL LTS:3 transient error clearing FLT_UPDATE: %d\n",
+				    connector->base.id, connector->name, ret);
+			return FRL_TRAIN_CONTINUE;
+		}
+		drm_err(display->drm,
+			"[CONNECTOR:%d:%s] FRL LTS:3 failed to clear FLT_UPDATE: %d\n",
+			connector->base.id, connector->name, ret);
+		return FRL_TRAIN_STOP;
+	}
 
 	return FRL_TRAIN_CONTINUE;
 }
@@ -4586,6 +4885,8 @@ frl_train_complete_ltsp(struct intel_encoder *encoder,
 {
 #define FLT_UPDATE_TIMEOUT_MS 200
 	struct intel_display *display = to_intel_display(encoder);
+	struct intel_hdmi *intel_hdmi = enc_to_intel_hdmi(encoder);
+	struct drm_connector *connector = &intel_hdmi->attached_connector->base;
 	enum transcoder trans = crtc_state->cpu_transcoder;
 	int update_flags;
 	u8 clear_flags = 0;
@@ -4596,17 +4897,25 @@ frl_train_complete_ltsp(struct intel_encoder *encoder,
 	intel_de_write(display, TRANS_HDMI_FRL_CFG(display, trans),
 		       buf | TRANS_HDMI_FRL_TRAINING_COMPLETE);
 
-	if (clear_scdc_update_flags(encoder, SCDC_FLT_UPDATE) < 0)
+	ret = clear_scdc_update_flags(encoder, SCDC_FLT_UPDATE);
+	if (ret < 0) {
+		drm_err(display->drm,
+			"[CONNECTOR:%d:%s] FRL LTS:P failed to clear FLT_UPDATE: %d\n",
+			connector->base.id, connector->name, ret);
 		return FRL_TRAIN_STOP;
+	}
 
 	ret = read_poll_timeout(get_frl_update_flags, update_flags,
-				update_flags < 0 ||
-				(update_flags & (SCDC_FRL_START | SCDC_FLT_UPDATE)),
-				1000, FLT_UPDATE_TIMEOUT_MS * USEC_PER_MSEC,
+				(update_flags < 0 &&
+				 !intel_hdmi_scdc_is_transient_err(update_flags)) ||
+				(update_flags >= 0 &&
+				 (update_flags & (SCDC_FRL_START | SCDC_FLT_UPDATE))),
+				2000, FLT_UPDATE_TIMEOUT_MS * USEC_PER_MSEC,
 				false, encoder);
 	if (update_flags < 0) {
-		drm_dbg_kms(display->drm,
-			    "Failed to read SCDC update flags: %d\n", update_flags);
+		drm_err(display->drm,
+			"[CONNECTOR:%d:%s] FRL LTS:P failed to read SCDC update flags: %d\n",
+			connector->base.id, connector->name, update_flags);
 		return FRL_TRAIN_STOP;
 	}
 	if (!ret && (update_flags & (SCDC_FRL_START | SCDC_FLT_UPDATE))) {
@@ -4617,8 +4926,9 @@ frl_train_complete_ltsp(struct intel_encoder *encoder,
 			clear_scdc_update_flags(encoder, clear_flags);
 			return FRL_TRAINING_PASSED;
 		}
-		drm_dbg_kms(display->drm,
-			    "FRL update received for retraining the lanes\n");
+		drm_err(display->drm,
+			"[CONNECTOR:%d:%s] FRL LTS:P sink requested retrain (update_flags=0x%02x)\n",
+			connector->base.id, connector->name, update_flags);
 		clear_scdc_update_flags(encoder, clear_flags);
 		return FRL_TRAIN_RETRAIN;
 	}
@@ -4642,11 +4952,10 @@ intel_hdmi_frl_train_lts3(struct intel_encoder *encoder,
 	intel_de_write(display, TRANS_HDMI_FRL_CFG(display, trans),
 		       buf | TRANS_HDMI_FRL_ENABLE);
 
-#define done (status != FRL_TRAIN_CONTINUE)
 	status = FRL_TRAIN_CONTINUE;
 	read_poll_timeout(intel_hdmi_train_lanes, status,
-			  done,
-			  1000, FLT_TIMEOUT_MS * USEC_PER_MSEC,
+			  status != FRL_TRAIN_CONTINUE,
+			  2000, FLT_TIMEOUT_MS * USEC_PER_MSEC,
 			  false, encoder, crtc_state, ffe_level);
 
 	if (status == FRL_TRAIN_CONTINUE) {
@@ -4677,6 +4986,8 @@ static int get_max_ffe_level(int rate_gbps)
 	return 3;
 }
 
+#define FRL_TRAIN_MAX_ATTEMPTS 3
+
 int intel_hdmi_start_frl(struct intel_encoder *encoder,
 			 const struct intel_crtc_state *crtc_state)
 {
@@ -4684,14 +4995,21 @@ int intel_hdmi_start_frl(struct intel_encoder *encoder,
 	struct intel_digital_port *dig_port = enc_to_dig_port(encoder);
 	struct intel_hdmi *intel_hdmi = &dig_port->hdmi;
 	struct intel_connector *intel_connector = intel_hdmi->attached_connector;
-	struct drm_connector *connector = &intel_connector->base;
+	struct drm_connector *connector;
+	enum transcoder trans = crtc_state->cpu_transcoder;
 	int req_rate = crtc_state->frl.required_lanes * crtc_state->frl.required_rate;
 	int ffe_level = get_max_ffe_level(req_rate);
-	enum frl_lt_status status;
+	enum frl_lt_status status = FRL_TRAIN_STOP;
 	int next_rate = -EINVAL;
+	int attempt;
 
 	if (!crtc_state->frl.enable)
 		return 0;
+
+	if (!intel_connector)
+		return -ENODEV;
+
+	connector = &intel_connector->base;
 
 	if (intel_hdmi->frl.trained &&
 	    intel_hdmi->frl.rate_gbps >= req_rate) {
@@ -4702,36 +5020,70 @@ int intel_hdmi_start_frl(struct intel_encoder *encoder,
 		return 0;
 	}
 
-	intel_hdmi_reset_frl_config(intel_hdmi);
-	intel_hdmi->frl.max_ffe_level = ffe_level;
+	for (attempt = 1; attempt <= FRL_TRAIN_MAX_ATTEMPTS; attempt++) {
+		intel_hdmi_reset_frl_config(intel_hdmi);
+		intel_hdmi->frl.max_ffe_level = ffe_level;
 
-	if (!intel_hdmi_frl_prepare_lts2(encoder,
-					 crtc_state,
-					 crtc_state->frl.required_rate,
-					 crtc_state->frl.required_lanes,
-					 ffe_level))
-		status = FRL_TRAIN_STOP;
-	else
-		status = intel_hdmi_frl_train_lts3(encoder, crtc_state, ffe_level);
+		if (attempt > 1)
+			intel_hdmi_prepare_for_frl_mode(crtc_state);
+
+		if (!intel_hdmi_frl_prepare_lts2(encoder,
+						 crtc_state,
+						 crtc_state->frl.required_rate,
+						 crtc_state->frl.required_lanes,
+						 ffe_level))
+			status = FRL_TRAIN_STOP;
+		else
+			status = intel_hdmi_frl_train_lts3(encoder, crtc_state,
+							   ffe_level);
+
+		if (status == FRL_TRAIN_RETRAIN) {
+			intel_de_rmw(display, TRANS_HDMI_FRL_CFG(display, trans),
+				     TRANS_HDMI_FRL_TRAINING_COMPLETE,
+				     TRANS_HDMI_FRL_ENABLE);
+			status = intel_hdmi_frl_train_lts3(encoder, crtc_state,
+							   ffe_level);
+		}
+
+		if (status != FRL_TRAIN_STOP ||
+		    attempt == FRL_TRAIN_MAX_ATTEMPTS)
+			break;
+
+		drm_warn(display->drm,
+			 "[CONNECTOR:%d:%s] FRL training attempt %d/%d failed with rate=%d, retrying after LTS:L\n",
+			 connector->base.id, connector->name,
+			 attempt, FRL_TRAIN_MAX_ATTEMPTS, req_rate);
+		intel_hdmi_frl_ltsl(encoder, crtc_state);
+		msleep(50);
+	}
 
 	switch (status) {
 	case FRL_TRAINING_PASSED:
 		intel_hdmi->frl.trained = true;
 		intel_hdmi->frl.rate_gbps = req_rate;
 		intel_hdmi->frl.max_ffe_level = ffe_level;
-		drm_dbg_kms(display->drm,
-			    "[CONNECTOR:%d:%s] FRL Training Passed with rate=%d\n",
-			    connector->base.id, connector->name,
-			    intel_hdmi->frl.rate_gbps);
+		drm_info(display->drm,
+			 "[CONNECTOR:%d:%s] FRL Training Passed with rate=%d (%d Gbps x %d lanes, ffe=[%u,%u,%u,%u], attempt %d, frl_cfg=0x%08x)\n",
+			 connector->base.id, connector->name,
+			 intel_hdmi->frl.rate_gbps,
+			 crtc_state->frl.required_rate,
+			 crtc_state->frl.required_lanes,
+			 intel_hdmi->frl.ffe_level[0],
+			 intel_hdmi->frl.ffe_level[1],
+			 intel_hdmi->frl.ffe_level[2],
+			 intel_hdmi->frl.ffe_level[3],
+			 attempt,
+			 intel_de_read(display, TRANS_HDMI_FRL_CFG(display, trans)));
 		return 0;
 	case FRL_TRAIN_STOP:
 		next_rate = 0;
 		break;
 	case FRL_CHANGE_RATE:
-		next_rate = get_next_frl_rate(req_rate);
-		break;
 	case FRL_TRAIN_RETRAIN:
-		fallthrough;
+		next_rate = get_next_frl_rate(req_rate);
+		if (next_rate < 0)
+			next_rate = 0;
+		break;
 	default:
 		goto ltsl_tmds_mode;
 	}
@@ -4740,24 +5092,23 @@ int intel_hdmi_start_frl(struct intel_encoder *encoder,
 		intel_hdmi->frl.rate_cap = next_rate;
 
 ltsl_tmds_mode:
-	if (crtc_state->frl.enable && !intel_hdmi->frl.trained)
+	if (crtc_state->frl.enable && !intel_hdmi->frl.trained) {
 		drm_err(display->drm,
-			"[CONNECTOR:%d:%s] FRL Training Failed with rate=%d\n",
+			"[CONNECTOR:%d:%s] FRL Training Failed with rate=%d (status=%d, next_rate=%d)\n",
 			connector->base.id, connector->name,
-			req_rate);
+			req_rate, status, next_rate);
+		/*
+		 * Cleanly transition sink to LTS:L and mark training complete
+		 * in HW so the transcoder still advances scanlines and emits
+		 * vblanks (preventing vblank/flip_done timeouts and KMS hang)
+		 * while modeset_retry_work renegotiates a working mode.
+		 */
+		intel_hdmi_frl_ltsl(encoder, crtc_state);
+		intel_de_rmw(display, TRANS_HDMI_FRL_CFG(display, trans),
+			     0, TRANS_HDMI_FRL_TRAINING_COMPLETE);
+	}
 
 	return -EINVAL;
-}
-
-static void intel_hdmi_frl_ltsl(struct intel_encoder *encoder,
-				const struct intel_crtc_state *crtc_state)
-{
-	struct intel_display *display = to_intel_display(encoder);
-	struct i2c_adapter *adapter =
-		intel_gmbus_get_adapter(display, intel_hdmi_ddc_pin(encoder));
-
-	drm_scdc_disable_frl(adapter);
-	drm_scdc_clear_update_flags(adapter, SCDC_FLT_UPDATE);
 }
 
 void intel_hdmi_disable_frl(struct intel_encoder *encoder,
@@ -4781,16 +5132,22 @@ void intel_hdmi_frl_cfg_write(const struct intel_crtc_state *crtc_state)
 {
 	struct intel_display *display = to_intel_display(crtc_state);
 	enum transcoder cpu_trans = crtc_state->cpu_transcoder;
-	u32 val;
+	u32 clear, val;
 
 	if (!crtc_state->frl.enable)
 		return;
 
+	clear = TRANS_HDMI_R_B_SCHED_ENABLE_MASK |
+		TRANS_HDMI_ACTIVE_CHAR_BUF_THRESH_MASK |
+		TRANS_HDMI_MIN_BLANK_CHAR_MASK |
+		TRANS_HDMI_FRL_PKT_PAYLOAD_MAX_MASK;
+
 	val = TRANS_HDMI_R_B_SCHED_ENABLE(crtc_state->frl.rsrc_sched_en);
 	val |= TRANS_HDMI_ACTIVE_CHAR_BUF_THRESH(crtc_state->frl.active_char_buf_threshold);
 	val |= TRANS_HDMI_MIN_BLANK_CHAR(TRANS_HDMI_MIN_BLANK_CHAR_VAL);
+	val |= TRANS_HDMI_FRL_PKT_PAYLOAD_MAX(TRANS_HDMI_PAYLOAD_UPPER_BOUND);
 
-	intel_de_rmw(display, TRANS_HDMI_FRL_CFG(display, cpu_trans), 0, val);
+	intel_de_rmw(display, TRANS_HDMI_FRL_CFG(display, cpu_trans), clear, val);
 }
 
 static void intel_hdmi_frl_cfg_read(struct intel_crtc_state *crtc_state)
@@ -4801,8 +5158,10 @@ static void intel_hdmi_frl_cfg_read(struct intel_crtc_state *crtc_state)
 
 	val = intel_de_read(display, TRANS_HDMI_FRL_CFG(display, cpu_trans));
 
-	if (val & TRANS_HDMI_FRL_ENABLE)
-		crtc_state->frl.enable = true;
+	if (!(val & TRANS_HDMI_FRL_ENABLE))
+		return;
+
+	crtc_state->frl.enable = true;
 
 	crtc_state->frl.rsrc_sched_en =
 		REG_FIELD_GET(TRANS_HDMI_R_B_SCHED_ENABLE_MASK, val);

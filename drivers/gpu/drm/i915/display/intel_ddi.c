@@ -1520,7 +1520,7 @@ int intel_ddi_level(struct intel_encoder *encoder,
 		return 0;
 
 	if (intel_crtc_has_type(crtc_state, INTEL_OUTPUT_HDMI)) {
-		if (intel_hdmi_is_frl(crtc_state->port_clock))
+		if (crtc_state->frl.enable)
 			level = intel_hdmi_frl_level(encoder, lane);
 		else
 			level = intel_ddi_hdmi_level(encoder, trans);
@@ -3615,14 +3615,17 @@ static void intel_ddi_enable_hdmi(struct intel_atomic_state *state,
 	intel_ddi_buf_enable(encoder, buf_ctl);
 
 	if (DISPLAY_VER(display) >= 14) {
-		if (crtc_state->frl.enable &&
-		    intel_hdmi_start_frl(encoder, crtc_state) < 0)
-			schedule_work(&intel_connector->modeset_retry_work);
+		if (crtc_state->frl.enable) {
+			if (intel_hdmi_start_frl(encoder, crtc_state) < 0) {
+				intel_connector_queue_modeset_retry_work(intel_connector);
+			} else {
+				intel_hdmi_frl_cfg_write(crtc_state);
+				intel_hdmi_frl_dfm_write(crtc_state);
+				intel_hdmi_hctotal_write(crtc_state);
+				intel_dsc_hdmi_pps_write(encoder, crtc_state);
+			}
+		}
 
-		intel_hdmi_frl_cfg_write(crtc_state);
-		intel_hdmi_frl_dfm_write(crtc_state);
-		intel_hdmi_hctotal_write(crtc_state);
-		intel_dsc_hdmi_pps_write(encoder, crtc_state);
 		intel_ddi_enable_transcoder_and_vblank(state, encoder, crtc_state);
 	}
 
