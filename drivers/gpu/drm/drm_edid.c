@@ -4215,6 +4215,7 @@ static int add_detailed_modes(struct drm_connector *connector,
 #define CTA_EXT_DB_HDR_STATIC_METADATA	6
 #define CTA_EXT_DB_420_VIDEO_DATA	14
 #define CTA_EXT_DB_420_VIDEO_CAP_MAP	15
+#define CTA_EXT_DB_T10VTDB		42
 #define CTA_EXT_DB_HF_EEODB		0x78
 #define CTA_EXT_DB_HF_SCDB		0x79
 
@@ -5380,6 +5381,58 @@ out:
 	*y420cmdb_map = map;
 }
 
+static struct drm_display_mode *
+drm_mode_displayid_formula(struct drm_device *dev,
+			   const struct displayid_formula_timings_9 *timings,
+			   bool type_10);
+
+static bool cea_db_is_t10vtdb(const struct cea_db *db)
+{
+	return cea_db_is_extended_tag(db, CTA_EXT_DB_T10VTDB) &&
+		cea_db_payload_len(db) >= 8;
+}
+
+static int do_t10vtdb_modes(struct drm_connector *connector,
+			    const u8 *data, u8 len)
+{
+	int timing_size, num_timings, i, modes = 0;
+	u8 t10_m;
+
+	if (len < 2)
+		return 0;
+
+	/*
+	 * CTA-861-I DisplayID Type X Video Timing Data Block (T10VTDB):
+	 * data[0] is the extended tag (0x2a), data[1] holds T10_M in bits 6:4
+	 * (number of extra bytes per descriptor beyond 6), followed by
+	 * DisplayID Type X formula timing descriptors.
+	 */
+	t10_m = (data[1] >> 4) & 0x7;
+	timing_size = 6 + t10_m;
+	if (timing_size != sizeof(struct displayid_formula_timings_9))
+		return 0;
+
+	len -= 2;
+	if (len < timing_size || len % timing_size)
+		return 0;
+
+	num_timings = len / timing_size;
+	for (i = 0; i < num_timings; i++) {
+		const struct displayid_formula_timings_9 *timings =
+			(const void *)(data + 2 + i * timing_size);
+		struct drm_display_mode *newmode;
+
+		newmode = drm_mode_displayid_formula(connector->dev, timings, true);
+		if (!newmode)
+			continue;
+
+		drm_mode_probed_add(connector, newmode);
+		modes++;
+	}
+
+	return modes;
+}
+
 static int add_cea_modes(struct drm_connector *connector,
 			 const struct drm_edid *drm_edid)
 {
@@ -5401,6 +5454,9 @@ static int add_cea_modes(struct drm_connector *connector,
 			/* Add 4:2:0(only) modes present in EDID */
 			modes += do_y420vdb_modes(connector, vdb420,
 						  cea_db_payload_len(db) - 1);
+		} else if (cea_db_is_t10vtdb(db)) {
+			modes += do_t10vtdb_modes(connector, cea_db_data(db),
+						  cea_db_payload_len(db));
 		}
 	}
 	cea_db_iter_end(&iter);
