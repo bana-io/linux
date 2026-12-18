@@ -412,7 +412,8 @@ hsw_dp_audio_config_update(struct intel_encoder *encoder,
 		     AUD_CONFIG_PIXEL_CLOCK_HDMI_MASK |
 		     AUD_CONFIG_UPPER_N_MASK |
 		     AUD_CONFIG_LOWER_N_MASK |
-		     AUD_CONFIG_N_PROG_ENABLE,
+		     AUD_CONFIG_N_PROG_ENABLE |
+		     AUD_CONFIG_DISABLE_NCTS,
 		     AUD_CONFIG_N_VALUE_INDEX);
 
 }
@@ -430,17 +431,34 @@ hsw_hdmi_audio_config_update(struct intel_encoder *encoder,
 
 	rate = acomp ? acomp->aud_sample_rate[port] : 0;
 
-	tmp = intel_de_read(display, HSW_AUD_CFG(cpu_transcoder));
-	tmp &= ~AUD_CONFIG_N_VALUE_INDEX;
-	tmp &= ~AUD_CONFIG_PIXEL_CLOCK_HDMI_MASK;
-	tmp &= ~AUD_CONFIG_N_PROG_ENABLE;
-	if (!crtc_state->frl.enable)
-		tmp |= audio_config_hdmi_pixel_clock(crtc_state);
-
 	if (crtc_state->frl.enable)
 		audio_config_hdmi_frl_get_n_cts(crtc_state, rate, &n, &cts);
 	else
 		n = audio_config_hdmi_get_n(crtc_state, rate);
+
+	/*
+	 * For HDMI 2.1 FRL, program the fixed-rate CTS value explicitly before
+	 * enabling N/CTS in HSW_AUD_CFG so HW never transmits a stale CTS or
+	 * derives CTS from the pixel/TMDS clock. For TMDS, disable manual CTS
+	 * programming and let HW calculate CTS.
+	 */
+	tmp = intel_de_read(display, HSW_AUD_M_CTS_ENABLE(cpu_transcoder));
+	tmp &= ~AUD_M_CTS_M_PROG_ENABLE;
+	tmp &= ~AUD_M_CTS_M_VALUE_INDEX;
+	tmp &= ~AUD_CONFIG_M_MASK;
+	if (crtc_state->frl.enable && cts > 0 && cts <= 0xfffff) {
+		tmp |= REG_FIELD_PREP(AUD_CONFIG_M_MASK, cts);
+		tmp |= AUD_M_CTS_M_PROG_ENABLE;
+	}
+	intel_de_write(display, HSW_AUD_M_CTS_ENABLE(cpu_transcoder), tmp);
+
+	tmp = intel_de_read(display, HSW_AUD_CFG(cpu_transcoder));
+	tmp &= ~AUD_CONFIG_N_VALUE_INDEX;
+	tmp &= ~AUD_CONFIG_PIXEL_CLOCK_HDMI_MASK;
+	tmp &= ~AUD_CONFIG_N_PROG_ENABLE;
+	tmp &= ~AUD_CONFIG_DISABLE_NCTS;
+	if (!crtc_state->frl.enable)
+		tmp |= audio_config_hdmi_pixel_clock(crtc_state);
 
 	if (n != 0) {
 		if (cts)
@@ -456,21 +474,6 @@ hsw_hdmi_audio_config_update(struct intel_encoder *encoder,
 	}
 
 	intel_de_write(display, HSW_AUD_CFG(cpu_transcoder), tmp);
-
-	/*
-	 * For HDMI 2.1 FRL, program the fixed-rate CTS value explicitly so HW
-	 * does not derive CTS from the pixel/TMDS clock. For TMDS, disable
-	 * manual CTS programming and let HW calculate CTS.
-	 */
-	tmp = intel_de_read(display, HSW_AUD_M_CTS_ENABLE(cpu_transcoder));
-	tmp &= ~AUD_M_CTS_M_PROG_ENABLE;
-	tmp &= ~AUD_M_CTS_M_VALUE_INDEX;
-	tmp &= ~AUD_CONFIG_M_MASK;
-	if (crtc_state->frl.enable && cts > 0 && cts <= 0xfffff) {
-		tmp |= REG_FIELD_PREP(AUD_CONFIG_M_MASK, cts);
-		tmp |= AUD_M_CTS_M_PROG_ENABLE;
-	}
-	intel_de_write(display, HSW_AUD_M_CTS_ENABLE(cpu_transcoder), tmp);
 }
 
 static void
@@ -510,10 +513,19 @@ static void hsw_audio_codec_disable(struct intel_encoder *encoder,
 	intel_de_rmw(display, HSW_AUD_CFG(cpu_transcoder),
 		     AUD_CONFIG_N_VALUE_INDEX |
 		     AUD_CONFIG_UPPER_N_MASK |
-		     AUD_CONFIG_LOWER_N_MASK,
+		     AUD_CONFIG_LOWER_N_MASK |
+		     AUD_CONFIG_DISABLE_NCTS,
 		     AUD_CONFIG_N_PROG_ENABLE |
+		     (old_crtc_state->frl.enable ?
+		      AUD_CONFIG_DISABLE_NCTS : 0) |
 		     (intel_crtc_has_dp_encoder(old_crtc_state) ?
 		      AUD_CONFIG_N_VALUE_INDEX : 0));
+
+	if (old_crtc_state->frl.enable)
+		intel_de_rmw(display, HSW_AUD_M_CTS_ENABLE(cpu_transcoder),
+			     AUD_M_CTS_M_PROG_ENABLE |
+			     AUD_M_CTS_M_VALUE_INDEX |
+			     AUD_CONFIG_M_MASK, 0);
 
 	/* Invalidate ELD */
 	intel_de_rmw(display, HSW_AUD_PIN_ELD_CP_VLD,
